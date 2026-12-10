@@ -1,0 +1,925 @@
+"""
+Replay-Recorder: nimmt den Bildschirm + Systemsound + Mikro dauerhaft in einen
+Ringpuffer auf und speichert per Hotkey die letzten N Sekunden als MP4.
+Läuft als Symbol im Infobereich (Tray) der Taskleiste.
+
+Video: ffmpeg ddagrab (Desktop Duplication, GPU) -> NVENC (RTX)
+Audio: WASAPI-Loopback des Standard-Ausgabegeräts + Mikrofon (soundcard)
+"""
+
+import collections
+import ctypes
+import ctypes.wintypes as wt
+import glob
+import json
+import os
+import queue
+import shutil
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import winreg
+import winsound
+from datetime import datetime
+
+import numpy as np
+import pystray
+import soundcard as sc
+from PIL import Image, ImageDraw
+
+APP_NAME = "Replay-Recorder"
+APP_VERSION = "1.0.0"
+
+# ============ STANDARD-EINSTELLUNGEN (werden von settings.json überschrieben) ============
+REPLAY_SECONDS = 180          # wie viele Sekunden gespeichert werden
+HOTKEY = "PRINT"              # Taste zum Speichern: PRINT (Druck), F1-F24, ...
+HOTKEY_MODS = []              # z.B. ["ALT"] oder ["CTRL", "SHIFT"]
+QUIT_HOTKEY = "F10"           # beendet das Programm (mit CTRL+ALT)
+FPS = 60
+MONITOR = 0                   # 0 = Hauptmonitor
+QUALITY_CQ = 21               # NVENC-Qualität: kleiner = besser/größer (18-28)
+CODEC = "h264_nvenc"          # oder "hevc_nvenc" (kleinere Dateien)
+RECORD_AUDIO = True           # Systemsound (Standard-Ausgabegerät)
+SYSTEM_VOLUME = 1.0           # Lautstärke Systemsound im Clip
+RECORD_MIC = True             # Mikrofon mit aufnehmen
+MIC_NAME = ""                 # leer = Standard-Mikrofon, sonst Teil des Namens, z.B. "Headset"
+MIC_VOLUME = 1.0              # Lautstärke Mikro im Clip (z.B. 1.5 = lauter)
+MIC_GATE_DB = -45             # Noise Gate: leiser als das wird stumm (None = aus)
+OUTPUT_DIR = os.path.join(os.path.expanduser("~"), "Videos", "Replays")
+AUTOSTART_DELAY = 20          # Sekunden Wartezeit beim Autostart (Audio/Voicemeeter laden lassen)
+AUDIO_RATE = 48000
+SEGMENT_SECONDS = 10
+# =========================================================================================
+
+# Installiert (PyInstaller-EXE): Einstellungen + Log in %APPDATA%\Replay-Recorder,
+# als Skript: im Programmordner.
+FROZEN = getattr(sys, "frozen", False)
+APP_DIR = os.path.dirname(sys.executable if FROZEN else os.path.abspath(__file__))
+DATA_DIR = (os.path.join(os.environ.get("APPDATA", APP_DIR), APP_NAME) if FROZEN else APP_DIR)
+os.makedirs(DATA_DIR, exist_ok=True)
+LOG_FILE = os.path.join(DATA_DIR, "recorder.log")
+SETTINGS_FILE = os.path.join(DATA_DIR, "settings.json")
+
+# Eigener Pufferordner pro Programmstart (mehrere Instanzen stören sich nicht)
+BUFFER_DIR = os.path.join(tempfile.gettempdir(), f"replay_recorder_buffer_{os.getpid()}")
+KEEP_SEGMENTS = REPLAY_SECONDS // SEGMENT_SECONDS + 4
+AUDIO_ON = RECORD_AUDIO or RECORD_MIC
+SETTINGS_BROKEN = False
+
+# settings.json-Schlüssel -> (Variable, Typ, Erklärung)
+CONFIG = {
+    "replay_seconds": ("REPLAY_SECONDS", int, "Wie viele Sekunden gespeichert werden (180 = 3 Minuten)"),
+    "hotkey": ("HOTKEY", str, "Taste zum Speichern: PRINT (Druck), F1-F24, PAUSE, SCROLL, INSERT, HOME, END oder ein Buchstabe"),
+    "hotkey_mods": ("HOTKEY_MODS", list, 'Zusatztasten zum Speichern, z.B. [] oder ["ALT"] oder ["CTRL", "SHIFT"]'),
+    "quit_hotkey": ("QUIT_HOTKEY", str, "Beenden mit Strg+Alt+diese Taste"),
+    "fps": ("FPS", int, "Bilder pro Sekunde (60 oder 30)"),
+    "monitor": ("MONITOR", int, "0 = Hauptmonitor, 1 = zweiter Monitor, ..."),
+    "quality_cq": ("QUALITY_CQ", int, "Videoqualität: kleiner = besser und größer (18-28), auch im Tray-Menü"),
+    "codec": ("CODEC", str, "h264_nvenc (läuft überall) oder hevc_nvenc (kleiner), auch im Tray-Menü"),
+    "record_system_audio": ("RECORD_AUDIO", bool, "Systemsound aufnehmen (true/false)"),
+    "system_volume": ("SYSTEM_VOLUME", float, "Lautstärke Systemsound (1.0 = 100 %), auch im Tray-Menü"),
+    "record_mic": ("RECORD_MIC", bool, "Mikrofon aufnehmen (true/false)"),
+    "mic_name": ("MIC_NAME", str, 'Leer = Standard-Mikrofon, sonst ein Teil des Gerätenamens, z.B. "Headset"'),
+    "mic_volume": ("MIC_VOLUME", float, "Lautstärke Mikrofon (1.0 = 100 %), auch im Tray-Menü"),
+    "mic_gate_db": ("MIC_GATE_DB", "gate", "Noise Gate in dB (z.B. -45), null = aus, auch im Tray-Menü"),
+    "output_dir": ("OUTPUT_DIR", str, "Ordner für die gespeicherten Clips"),
+    "autostart_delay": ("AUTOSTART_DELAY", int, "Wartezeit in Sekunden beim Start mit Windows"),
+}
+VOLUME_STEPS = [0.0, 0.5, 0.75, 1.0, 1.25, 1.5, 2.0, 3.0]
+GATE_STEPS = [(None, "Aus"), (-55, "Sehr leicht (-55 dB)"), (-50, "Leicht (-50 dB)"),
+              (-45, "Mittel (-45 dB)"), (-40, "Stark (-40 dB)"), (-35, "Sehr stark (-35 dB)")]
+QUALITY_STEPS = [(18, "Sehr hoch (CQ 18, große Dateien)"), (21, "Hoch (CQ 21)"),
+                 (24, "Mittel (CQ 24)"), (27, "Platzsparend (CQ 27)")]
+CODEC_STEPS = [("h264_nvenc", "H.264 (läuft überall)"),
+               ("hevc_nvenc", "HEVC / H.265 (ca. 35 % kleiner)")]
+
+
+def _convert(kind, value):
+    if kind == "gate":
+        return None if value is None else int(round(float(value)))
+    if kind is bool:
+        if isinstance(value, str):
+            return value.strip().lower() in ("1", "true", "ja", "yes", "an")
+        return bool(value)
+    if kind is list:
+        return [str(v) for v in value] if isinstance(value, list) else [str(value)]
+    return kind(value)
+
+
+def _read_settings_file():
+    """Liefert die Einstellungen als dict, {} wenn die Datei fehlt,
+    None wenn sie kaputt ist (z.B. Tippfehler beim Bearbeiten)."""
+    try:
+        with open(SETTINGS_FILE, encoding="utf-8-sig") as f:  # -sig: auch mit BOM
+            data = json.load(f)
+        return data if isinstance(data, dict) else None
+    except FileNotFoundError:
+        return {}
+    except (OSError, ValueError) as e:
+        print(f"settings.json ist fehlerhaft und wird ignoriert: {e}")
+        return None
+
+
+def load_settings():
+    """settings.json laden (überschreibt die Standardwerte oben). Fehlt sie,
+    wird sie mit allen Standardwerten angelegt."""
+    global KEEP_SEGMENTS, AUDIO_ON, SETTINGS_BROKEN
+    data = _read_settings_file()
+    SETTINGS_BROKEN = data is None
+    if SETTINGS_BROKEN:
+        data = {}
+    for key, (name, kind, _) in CONFIG.items():
+        if key in data:
+            try:
+                globals()[name] = _convert(kind, data[key])
+            except (TypeError, ValueError):
+                print(f"Ungültiger Wert für {key}: {data[key]!r} (Standard wird benutzt)")
+    if CODEC not in dict(CODEC_STEPS):
+        globals()["CODEC"] = "h264_nvenc"
+    KEEP_SEGMENTS = REPLAY_SECONDS // SEGMENT_SECONDS + 4
+    AUDIO_ON = RECORD_AUDIO or RECORD_MIC
+    if not SETTINGS_BROKEN and not all(k in data for k in CONFIG):
+        save_settings()  # fehlende Einträge ergänzen, damit man alles sieht
+
+
+def save_settings(*names):
+    """Einstellungen schreiben. Mit `names` nur diese Variablen aktualisieren,
+    damit Änderungen, die jemand von Hand in der Datei gemacht hat, erhalten bleiben."""
+    data = _read_settings_file()
+    if data is None:  # kaputte Datei nicht einfach überschreiben, sondern sichern
+        shutil.copyfile(SETTINGS_FILE, SETTINGS_FILE + ".kaputt.bak")
+        print(f"Fehlerhafte settings.json gesichert als {SETTINGS_FILE}.kaputt.bak")
+        data = {}
+    for key, (name, _, _) in CONFIG.items():
+        if not names or name in names or key not in data:
+            data[key] = globals()[name]
+    data["_hinweis"] = (f"Einstellungen von {APP_NAME}. Nach Änderungen hier im Tray-Menü "
+                        "'Neu starten' wählen. Erklärungen siehe _erklärung.")
+    data["_erklärung"] = {key: desc for key, (_, _, desc) in CONFIG.items()}
+    ordered = {k: data[k] for k in ("_hinweis", *CONFIG, "_erklärung") if k in data}
+    with open(SETTINGS_FILE, "w", encoding="utf-8") as f:
+        json.dump(ordered, f, indent=2, ensure_ascii=False)
+
+user32 = ctypes.windll.user32
+kernel32 = ctypes.windll.kernel32
+MOD = {"ALT": 0x1, "CTRL": 0x2, "SHIFT": 0x4, "WIN": 0x8}
+MOD_NOREPEAT = 0x4000
+WM_HOTKEY = 0x0312
+WM_QUIT = 0x0012
+NO_WINDOW = subprocess.CREATE_NO_WINDOW  # keine schwarzen Konsolenfenster
+
+
+RUN_KEY = r"Software\Microsoft\Windows\CurrentVersion\Run"
+APPROVED_KEY = r"Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run"
+AUTOSTART_NAME = "ReplayRecorder"
+
+
+def start_command() -> str:
+    return autostart_command().replace(" --autostart", "")
+
+
+def autostart_command() -> str:
+    if FROZEN:  # installierte Version
+        return f'"{sys.executable}" --autostart'
+    # Als Skript: bevorzugt Replay-Recorder.exe (eigener Name in Windows, siehe make_exe.py)
+    scripts = os.path.dirname(sys.executable)
+    exe = os.path.join(scripts, "Replay-Recorder.exe")
+    if not os.path.exists(exe):
+        exe = os.path.join(scripts, "pythonw.exe")
+    if not os.path.exists(exe):
+        exe = sys.executable
+    return f'"{exe}" "{os.path.abspath(__file__)}" --autostart'
+
+
+def refresh_autostart():
+    """Falls der Autostart an ist, aber noch auf ein altes Programm zeigt
+    (z.B. pythonw.exe), den Eintrag auf den aktuellen Befehl umstellen."""
+    try:
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, RUN_KEY) as k:
+            current = winreg.QueryValueEx(k, AUTOSTART_NAME)[0]
+    except OSError:
+        return
+    if current != autostart_command() and autostart_enabled():
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, RUN_KEY, 0, winreg.KEY_SET_VALUE) as k:
+            winreg.SetValueEx(k, AUTOSTART_NAME, 0, winreg.REG_SZ, autostart_command())
+        print("Autostart-Eintrag aktualisiert.")
+
+
+def autostart_enabled() -> bool:
+    """An, wenn der Run-Eintrag existiert und er nicht im Task-Manager
+    (Autostart-Apps) deaktiviert wurde."""
+    try:
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, RUN_KEY) as k:
+            winreg.QueryValueEx(k, AUTOSTART_NAME)
+    except OSError:
+        return False
+    try:
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, APPROVED_KEY) as k:
+            data, _ = winreg.QueryValueEx(k, AUTOSTART_NAME)
+            return not (data and data[0] & 1)  # ungerades erstes Byte = deaktiviert
+    except OSError:
+        return True
+
+
+def set_autostart(enable: bool):
+    with winreg.CreateKey(winreg.HKEY_CURRENT_USER, RUN_KEY) as k:
+        if enable:
+            winreg.SetValueEx(k, AUTOSTART_NAME, 0, winreg.REG_SZ, autostart_command())
+        else:
+            try:
+                winreg.DeleteValue(k, AUTOSTART_NAME)
+            except FileNotFoundError:
+                pass
+    # Eventuelle "deaktiviert"-Markierung aus dem Task-Manager entfernen
+    try:
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, APPROVED_KEY, 0, winreg.KEY_SET_VALUE) as k:
+            winreg.DeleteValue(k, AUTOSTART_NAME)
+    except OSError:
+        pass
+
+
+class RecorderError(Exception):
+    """Fehler, der dem Nutzer als Meldungsfenster angezeigt wird."""
+
+
+def key_label(name: str) -> str:
+    return {"PRINT": "Druck", "DRUCK": "Druck", "SCROLL": "Rollen",
+            "INSERT": "Einfg", "HOME": "Pos1", "END": "Ende"}.get(name.upper(), name.upper())
+
+
+def vk_code(name: str) -> int:
+    name = name.upper()
+    special = {"PRINT": 0x2C, "DRUCK": 0x2C, "PAUSE": 0x13, "SCROLL": 0x91,
+               "INSERT": 0x2D, "HOME": 0x24, "END": 0x23}
+    if name in special:
+        return special[name]
+    if name.startswith("F") and name[1:].isdigit():
+        return 0x70 + int(name[1:]) - 1
+    if len(name) == 1:
+        return ord(name)
+    raise ValueError(f"Unbekannte Taste: {name}")
+
+
+def find_ffmpeg() -> str:
+    local = os.path.join(APP_DIR, "ffmpeg.exe")
+    if os.path.exists(local):
+        return local
+    found = shutil.which("ffmpeg")
+    if found:
+        return found
+    pattern = os.path.join(os.environ.get("LOCALAPPDATA", ""), "Microsoft", "WinGet",
+                           "Packages", "Gyan.FFmpeg*", "*", "bin", "ffmpeg.exe")
+    hits = glob.glob(pattern)
+    if hits:
+        return hits[0]
+    raise RecorderError("ffmpeg nicht gefunden. Installiere es mit:\n"
+                        "  winget install --id Gyan.FFmpeg -e\n"
+                        "oder lege ffmpeg.exe in den Replay-Recorder-Ordner.")
+
+
+class NoiseGate:
+    """Schaltet das Mikro stumm, solange es leiser als `threshold_db` ist
+    (Atmen, Tastatur, Rauschen). Sprache öffnet das Gate sofort.
+
+    - Hysterese: offen bleibt es bis 2 dB unter der Schwelle
+    - Hold: nach dem letzten lauten Moment noch 250 ms offen (Wortenden)
+    - weiche Rampen (5 ms auf, 150 ms zu), damit es nicht knackt
+    """
+
+    HYSTERESIS_DB = 2.0
+    HOLD_S = 0.25
+    ATTACK_S = 0.005
+    RELEASE_S = 0.15
+
+    def __init__(self, threshold_db, rate=AUDIO_RATE):
+        self.threshold_db = threshold_db  # None = Gate aus
+        self.rate = rate
+        self.gain = 0.0
+        self.hold = 0.0
+        self.open = False
+        self.levels = collections.deque(maxlen=2000)  # letzte Pegel (fürs Einmessen)
+
+    def process(self, block):
+        """block: float32 (n, kanäle), wird mit dem Gate-Verlauf multipliziert."""
+        n = len(block)
+        rms = float(np.sqrt(np.mean(np.square(block)))) + 1e-9
+        level_db = 20 * np.log10(rms)
+        self.levels.append(level_db)
+        if self.threshold_db is None:
+            self.gain, self.open = 1.0, True
+            return block
+        limit = self.threshold_db - (self.HYSTERESIS_DB if self.open else 0.0)
+        if level_db >= limit:
+            self.open = True
+            self.hold = self.HOLD_S
+        else:
+            self.hold -= n / self.rate
+            if self.hold <= 0:
+                self.open = False
+        target = 1.0 if self.open else 0.0
+        if self.gain == target:
+            return block if target else np.zeros_like(block)
+        step = 1.0 / ((self.ATTACK_S if target > self.gain else self.RELEASE_S) * self.rate)
+        ramp = self.gain + np.sign(target - self.gain) * step * np.arange(1, n + 1)
+        ramp = np.clip(ramp, 0.0, 1.0).astype(np.float32)
+        self.gain = float(ramp[-1])
+        return block * ramp[:, None]
+
+
+class AudioSource:
+    """Eine Audioquelle (Systemsound-Loopback oder Mikrofon) mit eigenem Puffer."""
+
+    def __init__(self, label, device, channels, volume, gate=None):
+        self.label = label
+        self.device = device
+        self.channels = channels
+        self.volume = volume
+        self.gate = gate
+        self.q = queue.Queue()
+        self.pending = np.zeros((0, 2), dtype=np.float32)
+
+    def reader(self, feeder):
+        try:
+            with self.device.recorder(samplerate=AUDIO_RATE, channels=self.channels,
+                                      blocksize=1024) as rec:
+                while feeder.running:
+                    data = rec.record(numframes=480).astype(np.float32)  # 10 ms
+                    if data.ndim == 1:
+                        data = data[:, None]
+                    if self.gate:  # vor der Lautstärke: Schwelle bezieht sich aufs Rohsignal
+                        data = self.gate.process(data)
+                    if data.shape[1] == 1:  # Mono-Mikro -> Stereo
+                        data = np.repeat(data, 2, axis=1)
+                    self.q.put(data[:, :2] * self.volume)
+        except Exception as e:
+            print(f"Audio-Fehler ({self.label}): {e}")
+
+    def take(self, need):
+        """Genau `need` Samples liefern, fehlende mit Stille auffüllen."""
+        while not self.q.empty():
+            self.pending = np.concatenate([self.pending, self.q.get_nowait()])
+        # Zu viel gepuffert (Geräteuhr läuft schneller) -> Überschuss verwerfen
+        if len(self.pending) > need + AUDIO_RATE // 10:
+            self.pending = self.pending[-need:]
+        chunk = self.pending[:need]
+        self.pending = self.pending[need:]
+        if len(chunk) < need:
+            chunk = np.concatenate([chunk, np.zeros((need - len(chunk), 2), np.float32)])
+        return chunk
+
+
+class AudioFeeder:
+    """Liest Systemsound und/oder Mikrofon, mischt beides und schreibt es im
+    Echtzeit-Takt nach ffmpeg. Fehlende Daten (z.B. Loopback bei Stille)
+    werden mit Nullen aufgefüllt, damit Bild und Ton synchron bleiben."""
+
+    def __init__(self, pipe):
+        self.pipe = pipe
+        self.running = True
+        self.sources = []
+        if RECORD_AUDIO:
+            speaker = sc.default_speaker()
+            loop = sc.get_microphone(id=str(speaker.name), include_loopback=True)
+            self.sources.append(AudioSource("System", loop, 2, SYSTEM_VOLUME))
+            print(f"Systemsound: {speaker.name}")
+        if RECORD_MIC:
+            mic = sc.get_microphone(MIC_NAME) if MIC_NAME else sc.default_microphone()
+            self.sources.append(AudioSource("Mikro", mic, 1, MIC_VOLUME,
+                                            gate=NoiseGate(MIC_GATE_DB)))
+            print(f"Mikrofon:    {mic.name}")
+
+    def writer(self):
+        start = time.perf_counter()
+        written = 0
+        while self.running:
+            time.sleep(0.01)
+            target = int((time.perf_counter() - start) * AUDIO_RATE)
+            need = target - written
+            if need <= 0:
+                continue
+            mix = np.zeros((need, 2), np.float32)
+            for src in self.sources:
+                mix += src.take(need)
+            pcm = (np.clip(mix, -1.0, 1.0) * 32767).astype(np.int16)
+            if not self.running:
+                break
+            try:
+                self.pipe.write(pcm.tobytes())
+            except (OSError, ValueError):  # Leitung geschlossen (Stop/Neustart)
+                break
+            written += need
+
+    def start(self):
+        for src in self.sources:
+            threading.Thread(target=src.reader, args=(self,), daemon=True).start()
+        threading.Thread(target=self.writer, daemon=True).start()
+
+
+def suggest_gate(breath_db, speech_db):
+    """Schwelle aus gemessenen Pegeln (Atmen / Sprechen) vorschlagen.
+    Gibt (schwelle, abstand_db) zurück."""
+    b = float(np.percentile(breath_db, 95))   # lauteste Atemgeräusche
+    s = float(np.percentile(speech_db, 75))   # typische Sprachlautstärke
+    thr = b + 4
+    if thr > s - 6:                           # wenig Abstand -> genau dazwischen
+        thr = (b + s) / 2
+    return int(round(thr)), s - b
+
+
+class Recorder:
+    def __init__(self, notify=None):
+        self.ffmpeg = find_ffmpeg()
+        self.proc = None
+        self.t0 = None  # Wallclock beim Start des ersten Segments
+        self.saving = threading.Lock()
+        self.notify = notify or (lambda title, text: None)
+        self.on_state = lambda saving: None  # Tray-Symbol umfärben
+        self.feeder = None
+        self.restarting = False
+        self._cleanup_started = False
+
+    def restart(self):
+        """Aufnahme mit neuen Einstellungen (Qualität/Format) neu starten.
+        Der bisherige Puffer wird dabei verworfen."""
+        with self.saving:  # falls gerade gespeichert wird: erst fertig werden lassen
+            self.restarting = True
+            try:
+                self.stop()
+                self.start()
+            finally:
+                self.restarting = False
+
+    def start(self):
+        # Reste von abgestürzten früheren Läufen entfernen (nicht von laufenden)
+        for old in glob.glob(os.path.join(tempfile.gettempdir(), "replay_recorder_buffer*")):
+            try:
+                pid = int(old.rsplit("_", 1)[1])
+                alive = subprocess.run(["tasklist", "/FI", f"PID eq {pid}", "/NH"],
+                                       capture_output=True, text=True,
+                                       creationflags=NO_WINDOW).stdout
+                if str(pid) in alive:
+                    continue
+            except ValueError:
+                # alter Ordner ohne PID: nur löschen, wenn seit 1 min unbenutzt
+                files = glob.glob(os.path.join(old, "*"))
+                if files and time.time() - max(map(os.path.getmtime, files)) < 60:
+                    continue
+            shutil.rmtree(old, ignore_errors=True)
+        os.makedirs(BUFFER_DIR, exist_ok=True)
+        os.makedirs(OUTPUT_DIR, exist_ok=True)
+
+        cmd = [self.ffmpeg, "-hide_banner", "-loglevel", "error",
+               "-f", "lavfi", "-i", f"ddagrab=output_idx={MONITOR}:framerate={FPS}:draw_mouse=1"]
+        if AUDIO_ON:
+            cmd += ["-f", "s16le", "-ar", str(AUDIO_RATE), "-ac", "2", "-i", "pipe:0"]
+        cmd += ["-map", "0:v"]
+        if AUDIO_ON:
+            cmd += ["-map", "1:a", "-c:a", "aac", "-b:a", "192k"]
+        cmd += ["-c:v", CODEC, "-preset", "p4", "-tune", "hq", "-rc", "vbr",
+                "-cq", str(QUALITY_CQ), "-b:v", "0", "-g", str(FPS * 2),
+                "-force_key_frames", f"expr:gte(t,n_forced*{SEGMENT_SECONDS})",
+                "-f", "segment", "-segment_time", str(SEGMENT_SECONDS),
+                "-segment_format", "mpegts", "-reset_timestamps", "0",
+                os.path.join(BUFFER_DIR, "seg_%06d.ts")]
+
+        self.proc = subprocess.Popen(
+            cmd, stdin=subprocess.PIPE if AUDIO_ON else subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL, stderr=sys.stderr,
+            creationflags=subprocess.HIGH_PRIORITY_CLASS | NO_WINDOW)
+        self.feeder = None
+        if AUDIO_ON:
+            self.feeder = AudioFeeder(self.proc.stdin)
+            self.feeder.start()
+
+        # Warten bis das erste Segment existiert -> Zeitbasis
+        for _ in range(100):
+            if self.proc.poll() is not None:
+                raise RecorderError("ffmpeg ist beim Start abgestürzt.\n"
+                                    f"Details stehen in {LOG_FILE}")
+            if self.segments():
+                self.t0 = time.time()
+                break
+            time.sleep(0.1)
+        else:
+            self.stop()
+            raise RecorderError("ffmpeg erzeugt keine Aufnahme.")
+        if not self._cleanup_started:
+            self._cleanup_started = True
+            threading.Thread(target=self.cleanup_loop, daemon=True).start()
+
+    def set_volume(self, label, volume):
+        """Lautstärke einer Quelle ("System"/"Mikro") sofort ändern."""
+        if self.feeder:
+            for src in self.feeder.sources:
+                if src.label == label:
+                    src.volume = volume
+
+    def mic_gate(self):
+        if self.feeder:
+            for src in self.feeder.sources:
+                if src.gate:
+                    return src.gate
+        return None
+
+    def set_gate(self, threshold_db):
+        """Noise-Gate-Schwelle des Mikros sofort ändern (None = aus)."""
+        gate = self.mic_gate()
+        if gate:
+            gate.threshold_db = threshold_db
+
+    def segments(self):
+        return sorted(glob.glob(os.path.join(BUFFER_DIR, "seg_*.ts")))
+
+    def cleanup_loop(self):
+        while True:
+            time.sleep(5)
+            if self.saving.locked() or self.restarting:
+                continue
+            segs = self.segments()
+            for old in segs[:-KEEP_SEGMENTS]:
+                try:
+                    os.remove(old)
+                except OSError:
+                    pass
+
+    def save(self):
+        if not self.saving.acquire(blocking=False):
+            print("Speichere bereits, bitte kurz warten ...")
+            return
+        print(f"[{datetime.now():%H:%M:%S}] Taste erkannt, speichere ...")
+        self.on_state(True)
+        try:
+            press = time.time() - self.t0  # Zeitpunkt des Tastendrucks in der Aufnahme
+            press_idx = int(press // SEGMENT_SECONDS)
+            # Warten, bis das Segment mit dem Tastendruck fertig geschrieben ist
+            # (ffmpeg schreibt mit Verzögerung; sonst fehlen die letzten Sekunden)
+            next_seg = os.path.join(BUFFER_DIR, f"seg_{press_idx + 1:06d}.ts")
+            deadline = time.time() + SEGMENT_SECONDS + 5
+            while (not os.path.exists(next_seg) and time.time() < deadline
+                   and self.proc.poll() is None):
+                time.sleep(0.2)
+            want_start = max(0.0, press - REPLAY_SECONDS)
+            first_idx = int(want_start // SEGMENT_SECONDS)
+            segs = [s for s in self.segments()
+                    if first_idx <= int(os.path.basename(s)[4:10]) <= press_idx]
+            if not segs:
+                print("Noch nichts aufgenommen.")
+                return
+            seg0_start = int(os.path.basename(segs[0])[4:10]) * SEGMENT_SECONDS
+            offset = max(0.0, want_start - seg0_start)
+
+            # Kopien, damit das Aufräumen nichts weglöscht
+            work = tempfile.mkdtemp(prefix="replay_save_")
+            copies = []
+            for s in segs:
+                dst = os.path.join(work, os.path.basename(s))
+                shutil.copyfile(s, dst)
+                copies.append(dst)
+            listfile = os.path.join(work, "list.txt")
+            with open(listfile, "w", encoding="utf-8") as f:
+                for c in copies:
+                    f.write(f"file '{c.replace(os.sep, '/')}'\n")
+
+            name = datetime.fromtimestamp(self.t0 + press).strftime("Replay_%Y-%m-%d_%H-%M-%S.mp4")
+            out = os.path.join(OUTPUT_DIR, name)
+            r = subprocess.run(
+                [self.ffmpeg, "-hide_banner", "-loglevel", "error", "-y",
+                 "-ss", f"{offset:.2f}",  # Input-Seek: springt auf Keyframe davor
+                 "-f", "concat", "-safe", "0", "-i", listfile,
+                 "-t", str(REPLAY_SECONDS),
+                 "-c", "copy", "-bsf:a", "aac_adtstoasc",
+                 *(["-tag:v", "hvc1"] if "hevc" in CODEC else []),  # HEVC-Kompatibilität
+                 "-movflags", "+faststart", out],
+                capture_output=True, text=True, creationflags=NO_WINDOW)
+            shutil.rmtree(work, ignore_errors=True)
+            if r.returncode == 0 and os.path.exists(out):
+                mb = os.path.getsize(out) / 1e6
+                print(f"[{datetime.now():%H:%M:%S}] Gespeichert: {out} ({mb:.0f} MB)")
+                winsound.MessageBeep(winsound.MB_OK)
+                self.notify("Replay gespeichert", f"{name} ({mb:.0f} MB)")
+            else:
+                print("Speichern fehlgeschlagen:\n" + r.stderr[-2000:])
+                winsound.MessageBeep(winsound.MB_ICONHAND)
+                self.notify("Speichern fehlgeschlagen", f"Details in {LOG_FILE}")
+        except Exception as e:
+            print(f"Fehler beim Speichern: {e!r}")
+            self.notify("Speichern fehlgeschlagen", str(e))
+        finally:
+            self.saving.release()
+            self.on_state(False)
+
+    def stop(self):
+        if self.feeder:
+            self.feeder.running = False  # Audio-Threads beenden
+        if self.proc and self.proc.stdin:
+            try:
+                self.proc.stdin.close()  # Audio-Leitung sauber schließen
+            except OSError:
+                pass
+        if self.proc and self.proc.poll() is None:
+            self.proc.terminate()
+            try:
+                self.proc.wait(5)
+            except subprocess.TimeoutExpired:
+                self.proc.kill()
+        shutil.rmtree(BUFFER_DIR, ignore_errors=True)
+
+
+def make_icon(color) -> Image.Image:
+    """Rundes Aufnahme-Symbol (roter Punkt im dunklen Ring)."""
+    img = Image.new("RGBA", (64, 64), (0, 0, 0, 0))
+    d = ImageDraw.Draw(img)
+    d.ellipse((2, 2, 62, 62), fill=(30, 30, 30, 255), outline=(230, 230, 230, 255), width=4)
+    d.ellipse((16, 16, 48, 48), fill=color)
+    return img
+
+
+ICON_REC = make_icon((220, 30, 30, 255))     # rot: nimmt auf
+ICON_SAVE = make_icon((255, 170, 0, 255))    # orange: speichert gerade
+
+
+def message_box(text, title="Replay-Recorder", error=True):
+    user32.MessageBoxW(None, str(text), title, 0x10 if error else 0x40)
+
+
+def setup_logging():
+    """Ohne Konsole (pythonw) gehen Ausgaben in recorder.log."""
+    if sys.stdout is None or sys.stderr is None:
+        log = open(LOG_FILE, "a", encoding="utf-8", buffering=1)
+        sys.stdout = sys.stderr = log
+    print(f"\n===== Start {datetime.now():%Y-%m-%d %H:%M:%S} =====")
+
+
+class HotkeyThread(threading.Thread):
+    """Globale Tasten (funktionieren auch im Spiel) über RegisterHotKey."""
+
+    def __init__(self, rec, on_quit):
+        super().__init__(daemon=True)
+        self.rec = rec
+        self.on_quit = on_quit
+        self.tid = None
+        self.ready = threading.Event()
+        self.error = None
+
+    def run(self):
+        self.tid = kernel32.GetCurrentThreadId()
+        mods = sum(MOD[m.upper()] for m in HOTKEY_MODS) | MOD_NOREPEAT
+        if not user32.RegisterHotKey(None, 1, mods, vk_code(HOTKEY)):
+            self.error = (f"Die Taste {key_label(HOTKEY)} ist schon belegt.\n"
+                          "Läuft der Replay-Recorder vielleicht schon (Symbol im Tray)?")
+            self.ready.set()
+            return
+        user32.RegisterHotKey(None, 2, MOD["CTRL"] | MOD["ALT"] | MOD_NOREPEAT,
+                              vk_code(QUIT_HOTKEY))
+        self.ready.set()
+        msg = wt.MSG()
+        while user32.GetMessageW(ctypes.byref(msg), None, 0, 0) > 0:
+            if msg.message == WM_HOTKEY:
+                if msg.wParam == 1:
+                    threading.Thread(target=self.rec.save, daemon=True).start()
+                elif msg.wParam == 2:
+                    self.on_quit()
+        user32.UnregisterHotKey(None, 1)
+        user32.UnregisterHotKey(None, 2)
+
+    def stop(self):
+        if self.tid:
+            user32.PostThreadMessageW(self.tid, WM_QUIT, 0, 0)
+
+
+def main():
+    setup_logging()
+    load_settings()
+    try:
+        refresh_autostart()
+    except OSError as e:
+        print(f"Autostart konnte nicht aktualisiert werden: {e}")
+    if "--autostart" in sys.argv:
+        # Nach der Anmeldung kurz warten, bis Treiber/Voicemeeter bereit sind
+        print(f"Autostart: warte {AUTOSTART_DELAY} s ...")
+        time.sleep(AUTOSTART_DELAY)
+    try:
+        rec = Recorder()
+        rec.start()
+    except RecorderError as e:
+        print(f"FEHLER: {e}")
+        message_box(e)
+        return
+
+    combo = "+".join(HOTKEY_MODS + [key_label(HOTKEY)])
+    minutes = f"{REPLAY_SECONDS // 60}:{REPLAY_SECONDS % 60:02d}"
+    icon = pystray.Icon("ReplayRecorder", ICON_REC, f"Replay-Recorder: nimmt auf ({combo} = speichern)")
+    rec.notify = lambda title, text: icon.notify(text, title)
+
+    def set_state(saving):
+        icon.icon = ICON_SAVE if saving else ICON_REC
+
+    rec.on_state = set_state
+
+    def quit_app(*_):
+        hotkeys.stop()
+        icon.stop()
+
+    hotkeys = HotkeyThread(rec, quit_app)
+    hotkeys.start()
+    hotkeys.ready.wait(5)
+    if hotkeys.error:
+        rec.stop()
+        print(f"FEHLER: {hotkeys.error}")
+        message_box(hotkeys.error)
+        return
+
+    def watchdog():
+        while True:
+            time.sleep(2)
+            if rec.restarting or rec.proc.poll() is None:
+                continue
+            if icon.visible:
+                print("ffmpeg wurde unerwartet beendet.")
+                message_box(f"Die Aufnahme wurde unerwartet beendet.\nDetails in {LOG_FILE}")
+                quit_app()
+            return
+
+    def change_video(setting, value, label):
+        """Qualität/Format ändern -> Aufnahme neu starten (im Hintergrund)."""
+        if globals()[setting] == value:
+            return
+
+        def run():
+            globals()[setting] = value
+            save_settings(setting)
+            print(f"Video: {setting} = {value}, starte Aufnahme neu ...")
+            icon.icon = ICON_SAVE
+            try:
+                rec.restart()
+            except RecorderError as e:
+                print(f"FEHLER: {e}")
+                message_box(e)
+                quit_app()
+                return
+            finally:
+                icon.icon = ICON_REC
+            icon.notify("Aufnahme wurde neu gestartet. Die Sekunden davor sind "
+                        "nicht mehr im Puffer.", label)
+        threading.Thread(target=run, daemon=True).start()
+
+    def choice_menu(setting, steps, title):
+        def choose(value, text):
+            return lambda ic, item: change_video(setting, value, f"{title}: {text}")
+
+        def is_current(value):
+            return lambda item: globals()[setting] == value
+
+        return pystray.Menu(*[pystray.MenuItem(text, choose(v, text), checked=is_current(v),
+                                               radio=True) for v, text in steps])
+
+    def toggle_autostart(ic, item):
+        enable = not autostart_enabled()
+        try:
+            set_autostart(enable)
+            print(f"Autostart {'an' if enable else 'aus'}")
+            ic.notify("Startet jetzt automatisch mit Windows." if enable
+                      else "Startet nicht mehr automatisch mit Windows.", "Autostart")
+        except OSError as e:
+            message_box(f"Autostart konnte nicht geändert werden:\n{e}")
+
+    def volume_menu(label, setting):
+        """Untermenü mit Lautstärke-Stufen; Haken bei der aktuellen Stufe."""
+
+        def choose(value):
+            def action(ic, item):
+                globals()[setting] = value
+                rec.set_volume(label, value)
+                save_settings(setting)
+                print(f"Lautstärke {label}: {value:.0%}")
+            return action
+
+        def is_current(value):
+            return lambda item: abs(globals()[setting] - value) < 1e-6
+
+        return pystray.Menu(*[
+            pystray.MenuItem("Aus" if v == 0 else f"{v:.0%}", choose(v),
+                             checked=is_current(v), radio=True)
+            for v in VOLUME_STEPS])
+
+    def apply_gate(value):
+        global MIC_GATE_DB
+        MIC_GATE_DB = value
+        rec.set_gate(value)
+        save_settings("MIC_GATE_DB")
+        print(f"Noise Gate: {'aus' if value is None else f'{value} dB'}")
+
+    def calibrate_gate(*_):
+        def run():
+            gate = rec.mic_gate()
+            if not gate:
+                return
+            ask = lambda text: user32.MessageBoxW(None, text, "Noise Gate einmessen",
+                                                  0x1 | 0x40 | 0x40000) == 1  # OK/Abbr.
+            if not ask("Schritt 1 von 2: ATMEN\n\nNach OK 5 Sekunden lang ganz normal "
+                       "atmen, aber NICHT sprechen.\nSitz dabei so wie beim Spielen."):
+                return
+            gate.levels.clear()
+            time.sleep(5)
+            breath = list(gate.levels)
+            if not ask("Schritt 2 von 2: SPRECHEN\n\nNach OK 5 Sekunden lang in normaler "
+                       "Lautstärke sprechen (z.B. zählen)."):
+                return
+            gate.levels.clear()
+            time.sleep(5)
+            speech = list(gate.levels)
+            if len(breath) < 100 or len(speech) < 100:
+                message_box("Es kamen keine Mikrofon-Daten an.")
+                return
+            thr, gap = suggest_gate(breath, speech)
+            apply_gate(thr)
+            text = f"Noise Gate auf {thr} dB eingestellt."
+            if gap < 8:
+                text += ("\n\nAchtung: Deine Stimme ist kaum lauter als dein Atmen "
+                         f"(nur {gap:.0f} dB Unterschied). Das Mikro etwas weiter vom "
+                         "Mund weg oder seitlich ausrichten hilft.")
+            user32.MessageBoxW(None, text, "Noise Gate einmessen", 0x40 | 0x40000)
+        threading.Thread(target=run, daemon=True).start()
+
+    def gate_menu():
+        def choose(value):
+            return lambda ic, item: apply_gate(value)
+
+        def is_current(value):
+            return lambda item: MIC_GATE_DB == value
+
+        known = [v for v, _ in GATE_STEPS]
+        items = [pystray.MenuItem(text, choose(v), checked=is_current(v), radio=True)
+                 for v, text in GATE_STEPS]
+        items.append(pystray.MenuItem(
+            lambda item: f"Eingemessen ({MIC_GATE_DB} dB)", lambda *_: None,
+            checked=lambda item: True, radio=True,
+            visible=lambda item: MIC_GATE_DB not in known))
+        items += [pystray.Menu.SEPARATOR,
+                  pystray.MenuItem("Einmessen ...", calibrate_gate)]
+        return pystray.Menu(*items)
+
+    restart_requested = threading.Event()
+
+    def restart_app(*_):
+        restart_requested.set()
+        quit_app()
+
+    def edit_settings(*_):
+        if not os.path.exists(SETTINGS_FILE):
+            save_settings()
+        subprocess.Popen(["notepad.exe", SETTINGS_FILE])
+        icon.notify("Nach dem Speichern im Tray-Menü 'Neu starten' wählen, "
+                    "damit die Änderungen wirken.", "Einstellungen")
+
+    icon.menu = pystray.Menu(
+        pystray.MenuItem(f"Letzte {minutes} min speichern ({combo})",
+                         lambda *_: threading.Thread(target=rec.save, daemon=True).start(),
+                         default=True),  # auch per Doppelklick aufs Symbol
+        pystray.MenuItem("Replays-Ordner öffnen", lambda *_: os.startfile(OUTPUT_DIR)),
+        pystray.Menu.SEPARATOR,
+        pystray.MenuItem("Mikrofon-Lautstärke", volume_menu("Mikro", "MIC_VOLUME"),
+                         visible=RECORD_MIC),
+        pystray.MenuItem("Mikrofon Noise Gate (Atmen ausblenden)", gate_menu(),
+                         visible=RECORD_MIC),
+        pystray.MenuItem("Systemsound-Lautstärke", volume_menu("System", "SYSTEM_VOLUME"),
+                         visible=RECORD_AUDIO),
+        pystray.Menu.SEPARATOR,
+        pystray.MenuItem("Videoqualität", choice_menu("QUALITY_CQ", QUALITY_STEPS,
+                                                       "Videoqualität")),
+        pystray.MenuItem("Videoformat", choice_menu("CODEC", CODEC_STEPS, "Videoformat")),
+        pystray.Menu.SEPARATOR,
+        pystray.MenuItem("Einstellungen bearbeiten", edit_settings),
+        pystray.MenuItem("Mit Windows starten", toggle_autostart,
+                         checked=lambda item: autostart_enabled()),
+        pystray.Menu.SEPARATOR,
+        pystray.MenuItem("Neu starten", restart_app),
+        pystray.MenuItem(f"Beenden (Strg+Alt+{QUIT_HOTKEY})", quit_app),
+    )
+
+    def on_ready(ic):
+        ic.visible = True
+        threading.Thread(target=watchdog, daemon=True).start()
+        print(f"Aufnahme läuft ({FPS} fps, Monitor {MONITOR}), Speichern mit {combo}.")
+        if SETTINGS_BROKEN:
+            ic.notify("settings.json enthält einen Fehler, es werden Standardwerte "
+                      "benutzt. Bitte über 'Einstellungen bearbeiten' prüfen.", "Einstellungen")
+        else:
+            ic.notify(f"{combo} speichert die letzten {minutes} min.", "Replay-Recorder läuft")
+
+    try:
+        icon.run(setup=on_ready)
+    finally:
+        hotkeys.stop()
+        hotkeys.join(3)  # Tasten freigeben, bevor eine neue Instanz sie belegt
+        rec.stop()
+        print("Beendet.")
+    if restart_requested.is_set():
+        print("Starte neu ...")
+        subprocess.Popen(start_command(), cwd=APP_DIR)
+
+
+if __name__ == "__main__":
+    main()

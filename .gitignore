@@ -1,0 +1,14 @@
+# Python / Umgebung
+.venv/
+__pycache__/
+*.pyc
+
+# Build-Ausgaben (der Installer kommt als GitHub-Release)
+build/
+dist/
+
+# Persönliche Dateien
+settings.json
+settings.json.kaputt.bak
+recorder.log
+*.lnk

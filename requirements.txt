@@ -1,0 +1,6 @@
+numpy==2.5.5
+SoundCard==0.4.6
+pystray==0.19.5
+pillow==13.0.0
+# nur zum Bauen von EXE und Installer:
+pyinstaller==6.22.3
