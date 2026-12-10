@@ -3,7 +3,7 @@ Replay-Recorder: nimmt den Bildschirm + Systemsound + Mikro dauerhaft in einen
 Ringpuffer auf und speichert per Hotkey die letzten N Sekunden als MP4.
 Läuft als Symbol im Infobereich (Tray) der Taskleiste.
 
-Video: ffmpeg ddagrab (Desktop Duplication, GPU) -> NVENC (RTX)
+Video: ffmpeg ddagrab (Desktop Duplication, GPU) -> NVENC / AMF / Quick Sync / x264
 Audio: WASAPI-Loopback des Standard-Ausgabegeräts + Mikrofon (soundcard)
 """
 
@@ -30,7 +30,7 @@ import soundcard as sc
 from PIL import Image, ImageDraw
 
 APP_NAME = "Replay-Recorder"
-APP_VERSION = "1.0.0"
+APP_VERSION = "1.1.0"
 
 # ============ STANDARD-EINSTELLUNGEN (werden von settings.json überschrieben) ============
 REPLAY_SECONDS = 180          # wie viele Sekunden gespeichert werden
@@ -40,7 +40,8 @@ QUIT_HOTKEY = "F10"           # beendet das Programm (mit CTRL+ALT)
 FPS = 60
 MONITOR = 0                   # 0 = Hauptmonitor
 QUALITY_CQ = 21               # NVENC-Qualität: kleiner = besser/größer (18-28)
-CODEC = "h264_nvenc"          # oder "hevc_nvenc" (kleinere Dateien)
+CODEC = "h264"                # oder "hevc" (kleinere Dateien)
+ENCODER = "auto"              # auto, nvidia, amd, intel oder cpu
 RECORD_AUDIO = True           # Systemsound (Standard-Ausgabegerät)
 SYSTEM_VOLUME = 1.0           # Lautstärke Systemsound im Clip
 RECORD_MIC = True             # Mikrofon mit aufnehmen
@@ -77,7 +78,8 @@ CONFIG = {
     "fps": ("FPS", int, "Bilder pro Sekunde (60 oder 30)"),
     "monitor": ("MONITOR", int, "0 = Hauptmonitor, 1 = zweiter Monitor, ..."),
     "quality_cq": ("QUALITY_CQ", int, "Videoqualität: kleiner = besser und größer (18-28), auch im Tray-Menü"),
-    "codec": ("CODEC", str, "h264_nvenc (läuft überall) oder hevc_nvenc (kleiner), auch im Tray-Menü"),
+    "codec": ("CODEC", str, "h264 (läuft überall) oder hevc (kleiner), auch im Tray-Menü"),
+    "encoder": ("ENCODER", str, "Grafikkarte für die Aufnahme: auto (erkennt selbst), nvidia, amd, intel oder cpu"),
     "record_system_audio": ("RECORD_AUDIO", bool, "Systemsound aufnehmen (true/false)"),
     "system_volume": ("SYSTEM_VOLUME", float, "Lautstärke Systemsound (1.0 = 100 %), auch im Tray-Menü"),
     "record_mic": ("RECORD_MIC", bool, "Mikrofon aufnehmen (true/false)"),
@@ -92,8 +94,43 @@ GATE_STEPS = [(None, "Aus"), (-55, "Sehr leicht (-55 dB)"), (-50, "Leicht (-50 d
               (-45, "Mittel (-45 dB)"), (-40, "Stark (-40 dB)"), (-35, "Sehr stark (-35 dB)")]
 QUALITY_STEPS = [(18, "Sehr hoch (CQ 18, große Dateien)"), (21, "Hoch (CQ 21)"),
                  (24, "Mittel (CQ 24)"), (27, "Platzsparend (CQ 27)")]
-CODEC_STEPS = [("h264_nvenc", "H.264 (läuft überall)"),
-               ("hevc_nvenc", "HEVC / H.265 (ca. 35 % kleiner)")]
+CODEC_STEPS = [("h264", "H.264 (läuft überall)"),
+               ("hevc", "HEVC / H.265 (ca. 35 % kleiner)")]
+
+# Video-Encoder je Grafikkarte. "auto" probiert sie in dieser Reihenfolge durch.
+ENCODERS = {
+    "nvidia": ("NVIDIA (NVENC)", {"h264": "h264_nvenc", "hevc": "hevc_nvenc"}),
+    "amd": ("AMD (AMF)", {"h264": "h264_amf", "hevc": "hevc_amf"}),
+    # Kopiermodus: Bild über den Arbeitsspeicher, z.B. bei Laptops, deren Bildschirm an
+    # der Intel-/AMD-Prozessorgrafik hängt, während die Grafikkarte kodiert
+    "nvidia_copy": ("NVIDIA (NVENC, Kopiermodus)", {"h264": "h264_nvenc", "hevc": "hevc_nvenc"}),
+    "amd_copy": ("AMD (AMF, Kopiermodus)", {"h264": "h264_amf", "hevc": "hevc_amf"}),
+    "intel": ("Intel (Quick Sync)", {"h264": "h264_qsv", "hevc": "hevc_qsv"}),
+    "cpu": ("Prozessor (x264, belastet die CPU)", {"h264": "libx264", "hevc": "libx264"}),
+}
+ENCODER_ORDER = ["nvidia", "amd", "nvidia_copy", "amd_copy", "intel", "cpu"]
+COPY_FILTER = "hwdownload,format=bgra,format=nv12"
+
+
+def video_args(backend, fmt, cq):
+    """ffmpeg-Argumente für einen Encoder: (Videofilter oder None, Encoder-Optionen).
+    ddagrab liefert Bilder im Grafikspeicher (D3D11). NVENC und AMF nehmen die direkt,
+    Intel/CPU brauchen eine Kopie in den Arbeitsspeicher (hwdownload)."""
+    enc = ENCODERS[backend][1][fmt]
+    vf = COPY_FILTER if backend.endswith("_copy") else None
+    if backend in ("nvidia", "nvidia_copy"):
+        return vf, ["-c:v", enc, "-preset", "p4", "-tune", "hq", "-rc", "vbr",
+                    "-cq", str(cq), "-b:v", "0"]
+    if backend in ("amd", "amd_copy"):
+        args = ["-c:v", enc, "-quality", "balanced", "-rc", "cqp",
+                "-qp_i", str(cq), "-qp_p", str(cq + 2)]
+        if fmt == "h264":
+            args += ["-qp_b", str(cq + 3)]
+        return vf, args
+    if backend == "intel":
+        return COPY_FILTER, ["-c:v", enc, "-global_quality", str(cq)]
+    return "hwdownload,format=bgra,format=yuv420p", ["-c:v", "libx264", "-preset", "veryfast",
+                                                     "-crf", str(cq)]
 
 
 def _convert(kind, value):
@@ -136,8 +173,11 @@ def load_settings():
                 globals()[name] = _convert(kind, data[key])
             except (TypeError, ValueError):
                 print(f"Ungültiger Wert für {key}: {data[key]!r} (Standard wird benutzt)")
-    if CODEC not in dict(CODEC_STEPS):
-        globals()["CODEC"] = "h264_nvenc"
+    # alte Werte (bis 1.0.0) übernehmen: "h264_nvenc" -> "h264"
+    codec = str(CODEC).split("_")[0]
+    globals()["CODEC"] = codec if codec in dict(CODEC_STEPS) else "h264"
+    if ENCODER not in ("auto", *ENCODERS):
+        globals()["ENCODER"] = "auto"
     KEEP_SEGMENTS = REPLAY_SECONDS // SEGMENT_SECONDS + 4
     AUDIO_ON = RECORD_AUDIO or RECORD_MIC
     if not SETTINGS_BROKEN and not all(k in data for k in CONFIG):
@@ -238,6 +278,26 @@ def set_autostart(enable: bool):
             winreg.DeleteValue(k, AUTOSTART_NAME)
     except OSError:
         pass
+
+
+def pid_alive(pid: int) -> bool:
+    """Läuft der Prozess noch? Direkt über die Windows-API (früher per 'tasklist',
+    dessen Ausgabe auf deutschem Windows nicht lesbar war -> Absturz)."""
+    k32 = ctypes.WinDLL("kernel32")
+    k32.OpenProcess.restype = wt.HANDLE  # 64-Bit-Handle nicht abschneiden
+    k32.OpenProcess.argtypes = [wt.DWORD, wt.BOOL, wt.DWORD]
+    k32.GetExitCodeProcess.argtypes = [wt.HANDLE, ctypes.POINTER(wt.DWORD)]
+    k32.CloseHandle.argtypes = [wt.HANDLE]
+    handle = k32.OpenProcess(0x1000, False, pid)  # PROCESS_QUERY_LIMITED_INFORMATION
+    if not handle:
+        return False
+    try:
+        code = wt.DWORD()
+        if not k32.GetExitCodeProcess(handle, ctypes.byref(code)):
+            return False
+        return code.value == 259  # STILL_ACTIVE
+    finally:
+        k32.CloseHandle(handle)
 
 
 class RecorderError(Exception):
@@ -439,6 +499,63 @@ class Recorder:
         self.feeder = None
         self.restarting = False
         self._cleanup_started = False
+        self.backend = None    # gefundener Encoder (nvidia/amd/intel/cpu)
+        self.video_fmt = None  # tatsächlich benutztes Format (h264/hevc)
+        self.driver_hint = None  # Hinweis, falls die Grafikkarte nur wegen des Treibers ausfällt
+
+    def probe_encoder(self, backend, fmt):
+        """Kurzer Test: Kann dieser Encoder auf diesem PC Bildschirmbilder kodieren?"""
+        vf, args = video_args(backend, fmt, QUALITY_CQ)
+        cmd = [self.ffmpeg, "-hide_banner", "-loglevel", "error",
+               "-f", "lavfi", "-i", f"ddagrab=output_idx={MONITOR}:framerate=10"]
+        cmd += (["-vf", vf] if vf else []) + args + ["-frames:v", "5", "-f", "null", "-"]
+        try:
+            r = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8",
+                               errors="replace", timeout=20, creationflags=NO_WINDOW)
+        except subprocess.TimeoutExpired:
+            print(f"Encoder-Test {backend}: Zeitüberschreitung")
+            return False
+        if r.returncode != 0:
+            err = r.stderr or ""
+            lines = err.strip().splitlines() or ["?"]
+            print(f"Encoder-Test {backend} ({fmt}): nicht verfügbar")
+            for line in lines[-4:]:  # Details für die Fehlersuche
+                print(f"    {line[:200]}")
+            low = err.lower()
+            # Grafikkarte vorhanden, aber Treiber zu alt -> später gezielt darauf hinweisen
+            if backend.startswith("nvidia") and "driver" in low and (
+                    "nvenc" in low or "api version" in low):
+                self.driver_hint = ("Der NVIDIA-Treiber ist zu alt für die Aufnahme mit der "
+                                    "Grafikkarte. Bitte den aktuellen Treiber von "
+                                    "nvidia.de/drivers installieren und danach neu starten.")
+            elif backend.startswith("amd") and ("amfrt" in low or "amf version" in low):
+                self.driver_hint = ("Der AMD-Treiber ist zu alt oder fehlt. Bitte den aktuellen "
+                                    "AMD-Software-Adrenalin-Treiber von amd.com installieren "
+                                    "und danach neu starten.")
+        return r.returncode == 0
+
+    def select_encoder(self):
+        self.driver_hint = None
+        if ENCODER == "auto":
+            order = ENCODER_ORDER
+        else:
+            order = [ENCODER] + ([f"{ENCODER}_copy"] if ENCODER in ("nvidia", "amd") else [])
+        if self.backend in order:  # zuletzt benutzten zuerst probieren
+            order = [self.backend] + [b for b in order if b != self.backend]
+        for backend in order:
+            # HEVC per CPU wäre zu langsam; kann eine Karte kein HEVC, dann H.264 versuchen
+            formats = ["h264"] if backend == "cpu" else list(dict.fromkeys([CODEC, "h264"]))
+            for f in formats:
+                if self.probe_encoder(backend, f):
+                    self.backend, self.video_fmt = backend, f
+                    print(f"Video-Encoder: {ENCODERS[backend][0]}, Format {f.upper()}")
+                    if backend != "cpu":
+                        self.driver_hint = None  # Grafikkarte funktioniert
+                    return
+        raise RecorderError(
+            "Es wurde kein funktionierender Video-Encoder gefunden.\n\n"
+            + (self.driver_hint or "Bitte den Grafiktreiber aktualisieren (NVIDIA, AMD oder Intel).")
+            + f"\n\nDetails stehen in {LOG_FILE}")
 
     def restart(self):
         """Aufnahme mit neuen Einstellungen (Qualität/Format) neu starten.
@@ -455,11 +572,7 @@ class Recorder:
         # Reste von abgestürzten früheren Läufen entfernen (nicht von laufenden)
         for old in glob.glob(os.path.join(tempfile.gettempdir(), "replay_recorder_buffer*")):
             try:
-                pid = int(old.rsplit("_", 1)[1])
-                alive = subprocess.run(["tasklist", "/FI", f"PID eq {pid}", "/NH"],
-                                       capture_output=True, text=True,
-                                       creationflags=NO_WINDOW).stdout
-                if str(pid) in alive:
+                if pid_alive(int(old.rsplit("_", 1)[1])):
                     continue
             except ValueError:
                 # alter Ordner ohne PID: nur löschen, wenn seit 1 min unbenutzt
@@ -469,6 +582,8 @@ class Recorder:
             shutil.rmtree(old, ignore_errors=True)
         os.makedirs(BUFFER_DIR, exist_ok=True)
         os.makedirs(OUTPUT_DIR, exist_ok=True)
+        self.select_encoder()
+        vf, venc = video_args(self.backend, self.video_fmt, QUALITY_CQ)
 
         cmd = [self.ffmpeg, "-hide_banner", "-loglevel", "error",
                "-f", "lavfi", "-i", f"ddagrab=output_idx={MONITOR}:framerate={FPS}:draw_mouse=1"]
@@ -477,8 +592,9 @@ class Recorder:
         cmd += ["-map", "0:v"]
         if AUDIO_ON:
             cmd += ["-map", "1:a", "-c:a", "aac", "-b:a", "192k"]
-        cmd += ["-c:v", CODEC, "-preset", "p4", "-tune", "hq", "-rc", "vbr",
-                "-cq", str(QUALITY_CQ), "-b:v", "0", "-g", str(FPS * 2),
+        if vf:
+            cmd += ["-vf", vf]
+        cmd += venc + ["-g", str(FPS * 2),
                 "-force_key_frames", f"expr:gte(t,n_forced*{SEGMENT_SECONDS})",
                 "-f", "segment", "-segment_time", str(SEGMENT_SECONDS),
                 "-segment_format", "mpegts", "-reset_timestamps", "0",
@@ -496,6 +612,7 @@ class Recorder:
         # Warten bis das erste Segment existiert -> Zeitbasis
         for _ in range(100):
             if self.proc.poll() is not None:
+                self.stop()  # Pufferordner nicht liegen lassen
                 raise RecorderError("ffmpeg ist beim Start abgestürzt.\n"
                                     f"Details stehen in {LOG_FILE}")
             if self.segments():
@@ -590,9 +707,9 @@ class Recorder:
                  "-f", "concat", "-safe", "0", "-i", listfile,
                  "-t", str(REPLAY_SECONDS),
                  "-c", "copy", "-bsf:a", "aac_adtstoasc",
-                 *(["-tag:v", "hvc1"] if "hevc" in CODEC else []),  # HEVC-Kompatibilität
+                 *(["-tag:v", "hvc1"] if self.video_fmt == "hevc" else []),  # HEVC-Kompatibilität
                  "-movflags", "+faststart", out],
-                capture_output=True, text=True, creationflags=NO_WINDOW)
+                capture_output=True, text=True, encoding="utf-8", errors="replace", creationflags=NO_WINDOW)
             shutil.rmtree(work, ignore_errors=True)
             if r.returncode == 0 and os.path.exists(out):
                 mb = os.path.getsize(out) / 1e6
@@ -890,6 +1007,8 @@ def main():
         pystray.MenuItem("Videoqualität", choice_menu("QUALITY_CQ", QUALITY_STEPS,
                                                        "Videoqualität")),
         pystray.MenuItem("Videoformat", choice_menu("CODEC", CODEC_STEPS, "Videoformat")),
+        pystray.MenuItem(lambda item: f"Encoder: {ENCODERS[rec.backend][0]}"
+                         if rec.backend else "Encoder: -", None, enabled=False),
         pystray.Menu.SEPARATOR,
         pystray.MenuItem("Einstellungen bearbeiten", edit_settings),
         pystray.MenuItem("Mit Windows starten", toggle_autostart,
@@ -903,6 +1022,11 @@ def main():
         ic.visible = True
         threading.Thread(target=watchdog, daemon=True).start()
         print(f"Aufnahme läuft ({FPS} fps, Monitor {MONITOR}), Speichern mit {combo}.")
+        if rec.driver_hint:  # Grafikkarte da, aber Treiber zu alt -> CPU-Ersatz läuft
+            threading.Thread(target=message_box, daemon=True, args=(
+                rec.driver_hint + "\n\nBis dahin nimmt der Replay-Recorder mit dem Prozessor "
+                "auf. Das funktioniert, belastet den PC beim Spielen aber spürbar.",
+                "Replay-Recorder: Treiber veraltet", False)).start()
         if SETTINGS_BROKEN:
             ic.notify("settings.json enthält einen Fehler, es werden Standardwerte "
                       "benutzt. Bitte über 'Einstellungen bearbeiten' prüfen.", "Einstellungen")
@@ -922,4 +1046,12 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    except Exception:  # unerwarteter Fehler: verständliche Meldung statt Absturzfenster
+        import traceback
+        details = traceback.format_exc()
+        print("UNERWARTETER FEHLER:\n" + details)
+        message_box("Der Replay-Recorder ist auf einen unerwarteten Fehler gestoßen und wurde "
+                    f"beendet.\n\n{details.strip().splitlines()[-1]}\n\n"
+                    f"Details stehen in {LOG_FILE}")
