@@ -103,3 +103,9 @@ Zum Entwickeln lässt sich das Skript auch direkt starten: `Replay-Recorder (Feh
 - Audio: WASAPI-Loopback des Standard-Ausgabegeräts + Mikrofon über [SoundCard](https://github.com/bastibe/SoundCard), in Python gemischt und an ffmpeg übergeben
 - Clip-Editor (Plus): `clip_editor.py` startet einen lokalen Server (nur `127.0.0.1`, mit zufälligem Token) und zeigt die Oberfläche aus `editor_ui/` in einem Microsoft-Edge-App-Fenster. Die Standard-Variante enthält beides nicht.
 - Tray: [pystray](https://github.com/moses-palmer/pystray), Tasten global über `RegisterHotKey`
+
+## Lizenz
+
+MIT-Lizenz, siehe [LICENSE](LICENSE). Du darfst den Code frei nutzen, ändern und weitergeben, solange der Copyright-Hinweis erhalten bleibt.
+
+Die Installer enthalten fremde Bibliotheken unter ihren eigenen Lizenzen, siehe [THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md). ffmpeg wird nicht mitgeliefert, sondern bei Bedarf separat über winget installiert.
