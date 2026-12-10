@@ -72,5 +72,6 @@ Zum Entwickeln lässt sich das Skript auch direkt starten: `Replay-Recorder (Feh
 ## Technik
 
 - Video: `ffmpeg` mit `ddagrab` (Desktop Duplication) → `*_nvenc` / `*_amf` / `*_qsv` / `libx264`, 10-Sekunden-Segmente im Temp-Ordner als Ringpuffer. Beim Start wird mit einem kurzen Test-Encode ermittelt, welcher Encoder funktioniert. Welcher es geworden ist, steht im Tray-Menü unter „Encoder“.
+- Wechselt ein Spiel in den Vollbildmodus oder ändert die Auflösung, bricht Windows die Bildschirmaufnahme kurz ab. Der Replay-Recorder erkennt das, startet die Aufnahme in etwa 1 s neu und behält dabei den bisherigen Puffer. Gespeicherte Clips werden aus den Abschnitten nahtlos zusammengesetzt.
 - Audio: WASAPI-Loopback des Standard-Ausgabegeräts + Mikrofon über [SoundCard](https://github.com/bastibe/SoundCard), in Python gemischt und an ffmpeg übergeben
 - Tray: [pystray](https://github.com/moses-palmer/pystray), Tasten global über `RegisterHotKey`

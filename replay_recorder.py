@@ -14,6 +14,7 @@ import glob
 import json
 import os
 import queue
+import re
 import shutil
 import subprocess
 import sys
@@ -30,7 +31,7 @@ import soundcard as sc
 from PIL import Image, ImageDraw
 
 APP_NAME = "Replay-Recorder"
-APP_VERSION = "1.1.0"
+APP_VERSION = "1.1.1"
 
 # ============ STANDARD-EINSTELLUNGEN (werden von settings.json überschrieben) ============
 REPLAY_SECONDS = 180          # wie viele Sekunden gespeichert werden
@@ -502,6 +503,12 @@ class Recorder:
         self.backend = None    # gefundener Encoder (nvidia/amd/intel/cpu)
         self.video_fmt = None  # tatsächlich benutztes Format (h264/hevc)
         self.driver_hint = None  # Hinweis, falls die Grafikkarte nur wegen des Treibers ausfällt
+        # Jeder ffmpeg-Start ist ein "Durchgang" mit eigenen Segmentdateien (r000_seg_...).
+        # So bleibt der Puffer erhalten, wenn die Aufnahme kurz neu gestartet werden muss.
+        self.runs = []         # [{"id", "t0", "end"}], t0/end = Wallclock
+        self.run_id = -1
+        self.capture_lost = False  # Windows hat die Bildschirmaufnahme abgebrochen
+        self._run_info = {}    # Durchgang -> (Codec, Auflösung), für das Zusammenfügen
 
     def probe_encoder(self, backend, fmt):
         """Kurzer Test: Kann dieser Encoder auf diesem PC Bildschirmbilder kodieren?"""
@@ -568,7 +575,52 @@ class Recorder:
             finally:
                 self.restarting = False
 
-    def start(self):
+    def recover(self):
+        """Aufnahme nach einer Unterbrechung wieder starten, Puffer behalten.
+        Typischer Fall: ein Spiel wechselt in den Vollbildmodus oder ändert die
+        Auflösung, dann bricht Windows die Bildschirmaufnahme ab (DXGI_ERROR_ACCESS_LOST).
+        Versucht es so lange, bis es klappt (z.B. auch bei gesperrtem Bildschirm)."""
+        self.restarting = True
+        self.on_state(True)
+        first_fail = None
+        attempt = 0
+        try:
+            while True:
+                with self.saving:  # nicht mitten in ein Speichern hinein
+                    self.stop(keep_buffer=True)
+                    try:
+                        # erst ohne neuen Encoder-Test (schneller), bei Problemen mit
+                        self.start(probe=attempt >= 3, keep_buffer=True)
+                        print(f"[{datetime.now():%H:%M:%S}] Aufnahme läuft wieder.")
+                        if first_fail and time.time() - first_fail > 60:
+                            self.notify("Aufnahme läuft wieder", "Der Replay-Puffer wird wieder gefüllt.")
+                        return
+                    except RecorderError as e:
+                        attempt += 1
+                        if attempt == 1:
+                            first_fail = time.time()
+                            print(f"Neustart der Aufnahme fehlgeschlagen ({e}), versuche es weiter ...")
+                        if attempt == 12:  # ca. 1 Minute ohne Erfolg
+                            self.notify("Aufnahme unterbrochen",
+                                        "Der Bildschirm kann gerade nicht aufgenommen werden. "
+                                        "Es wird automatisch weiter versucht.")
+                time.sleep(2 if attempt < 5 else 5 if attempt < 30 else 15)
+        finally:
+            self.restarting = False
+            self.on_state(False)
+
+    def _read_stderr(self, proc):
+        """ffmpeg-Meldungen ins Log schreiben und Abbruch der Bildschirmaufnahme erkennen."""
+        for raw in proc.stderr:
+            line = (raw.decode("utf-8", "replace") if isinstance(raw, bytes) else raw).rstrip()
+            if not line:
+                continue
+            print(line)
+            if proc is self.proc and ("AcquireNextFrame failed" in line or
+                                      ("in#0" in line and "Error during demuxing" in line)):
+                self.capture_lost = True
+
+    def start(self, probe=True, keep_buffer=False):
         # Reste von abgestürzten früheren Läufen entfernen (nicht von laufenden)
         for old in glob.glob(os.path.join(tempfile.gettempdir(), "replay_recorder_buffer*")):
             try:
@@ -580,10 +632,16 @@ class Recorder:
                 if files and time.time() - max(map(os.path.getmtime, files)) < 60:
                     continue
             shutil.rmtree(old, ignore_errors=True)
+        if not keep_buffer:
+            shutil.rmtree(BUFFER_DIR, ignore_errors=True)
+            self.runs, self._run_info = [], {}
         os.makedirs(BUFFER_DIR, exist_ok=True)
         os.makedirs(OUTPUT_DIR, exist_ok=True)
-        self.select_encoder()
+        if probe or self.backend is None:
+            self.select_encoder()
         vf, venc = video_args(self.backend, self.video_fmt, QUALITY_CQ)
+        self.run_id += 1
+        self.capture_lost = False
 
         cmd = [self.ffmpeg, "-hide_banner", "-loglevel", "error",
                "-f", "lavfi", "-i", f"ddagrab=output_idx={MONITOR}:framerate={FPS}:draw_mouse=1"]
@@ -598,12 +656,13 @@ class Recorder:
                 "-force_key_frames", f"expr:gte(t,n_forced*{SEGMENT_SECONDS})",
                 "-f", "segment", "-segment_time", str(SEGMENT_SECONDS),
                 "-segment_format", "mpegts", "-reset_timestamps", "0",
-                os.path.join(BUFFER_DIR, "seg_%06d.ts")]
+                os.path.join(BUFFER_DIR, f"r{self.run_id:03d}_seg_%06d.ts")]
 
         self.proc = subprocess.Popen(
             cmd, stdin=subprocess.PIPE if AUDIO_ON else subprocess.DEVNULL,
-            stdout=subprocess.DEVNULL, stderr=sys.stderr,
+            stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
             creationflags=subprocess.HIGH_PRIORITY_CLASS | NO_WINDOW)
+        threading.Thread(target=self._read_stderr, args=(self.proc,), daemon=True).start()
         self.feeder = None
         if AUDIO_ON:
             self.feeder = AudioFeeder(self.proc.stdin)
@@ -612,15 +671,16 @@ class Recorder:
         # Warten bis das erste Segment existiert -> Zeitbasis
         for _ in range(100):
             if self.proc.poll() is not None:
-                self.stop()  # Pufferordner nicht liegen lassen
+                self.stop(keep_buffer)  # Pufferordner nicht liegen lassen
                 raise RecorderError("ffmpeg ist beim Start abgestürzt.\n"
                                     f"Details stehen in {LOG_FILE}")
-            if self.segments():
+            if self.segments(self.run_id):
                 self.t0 = time.time()
+                self.runs.append({"id": self.run_id, "t0": self.t0, "end": None})
                 break
             time.sleep(0.1)
         else:
-            self.stop()
+            self.stop(keep_buffer)
             raise RecorderError("ffmpeg erzeugt keine Aufnahme.")
         if not self._cleanup_started:
             self._cleanup_started = True
@@ -646,8 +706,27 @@ class Recorder:
         if gate:
             gate.threshold_db = threshold_db
 
-    def segments(self):
-        return sorted(glob.glob(os.path.join(BUFFER_DIR, "seg_*.ts")))
+    def segments(self, run=None):
+        """Segmentdateien eines Durchgangs (oder aller), in zeitlicher Reihenfolge."""
+        pattern = "r*_seg_*.ts" if run is None else f"r{run:03d}_seg_*.ts"
+        return sorted(glob.glob(os.path.join(BUFFER_DIR, pattern)))
+
+    @staticmethod
+    def seg_index(path):
+        return int(os.path.basename(path).rsplit("_", 1)[1][:-3])
+
+    def run_info(self, run, first_seg):
+        """(Codec, Auflösung) eines Durchgangs, damit nur Passendes zusammengefügt wird
+        (z.B. spielt ein Spiel in einer anderen Auflösung als der Desktop)."""
+        if run not in self._run_info:
+            r = subprocess.run([self.ffmpeg, "-hide_banner", "-i", first_seg],
+                               capture_output=True, text=True, encoding="utf-8",
+                               errors="replace", creationflags=NO_WINDOW)
+            m = re.search(r"Video: (\w+).*?, (\d{2,5}x\d{2,5})", r.stderr or "")
+            if not m:
+                return None  # (noch) nicht lesbar -> nicht zwischenspeichern
+            self._run_info[run] = m.groups()
+        return self._run_info[run]
 
     def cleanup_loop(self):
         while True:
@@ -660,6 +739,9 @@ class Recorder:
                     os.remove(old)
                 except OSError:
                     pass
+            # Durchgänge ohne Dateien vergessen (der laufende bleibt)
+            alive = {int(os.path.basename(s)[1:4]) for s in segs[-KEEP_SEGMENTS:]}
+            self.runs = [r for r in self.runs if r["id"] in alive or r["id"] == self.run_id]
 
     def save(self):
         if not self.saving.acquire(blocking=False):
@@ -668,24 +750,56 @@ class Recorder:
         print(f"[{datetime.now():%H:%M:%S}] Taste erkannt, speichere ...")
         self.on_state(True)
         try:
-            press = time.time() - self.t0  # Zeitpunkt des Tastendrucks in der Aufnahme
-            press_idx = int(press // SEGMENT_SECONDS)
-            # Warten, bis das Segment mit dem Tastendruck fertig geschrieben ist
-            # (ffmpeg schreibt mit Verzögerung; sonst fehlen die letzten Sekunden)
-            next_seg = os.path.join(BUFFER_DIR, f"seg_{press_idx + 1:06d}.ts")
-            deadline = time.time() + SEGMENT_SECONDS + 5
-            while (not os.path.exists(next_seg) and time.time() < deadline
-                   and self.proc.poll() is None):
-                time.sleep(0.2)
-            want_start = max(0.0, press - REPLAY_SECONDS)
-            first_idx = int(want_start // SEGMENT_SECONDS)
-            segs = [s for s in self.segments()
-                    if first_idx <= int(os.path.basename(s)[4:10]) <= press_idx]
-            if not segs:
+            press_wall = time.time()  # Zeitpunkt des Tastendrucks
+            if not self.runs:
                 print("Noch nichts aufgenommen.")
                 return
-            seg0_start = int(os.path.basename(segs[0])[4:10]) * SEGMENT_SECONDS
-            offset = max(0.0, want_start - seg0_start)
+            cur = self.runs[-1]
+            press_idx = int((press_wall - cur["t0"]) // SEGMENT_SECONDS)
+            # Warten, bis das Segment mit dem Tastendruck fertig geschrieben ist
+            # (ffmpeg schreibt mit Verzögerung; sonst fehlen die letzten Sekunden)
+            next_seg = os.path.join(BUFFER_DIR, f"r{cur['id']:03d}_seg_{press_idx + 1:06d}.ts")
+            deadline = time.time() + SEGMENT_SECONDS + 5
+            while (cur["end"] is None and not os.path.exists(next_seg)
+                   and time.time() < deadline and self.proc.poll() is None):
+                time.sleep(0.2)
+
+            # Passende Segmente aus allen Durchgängen im Zeitfenster sammeln
+            want_start = press_wall - REPLAY_SECONDS
+            chosen = []  # (Datei, Startzeit, Durchgang)
+            for run in list(self.runs):
+                for s in self.segments(run["id"]):
+                    start = run["t0"] + self.seg_index(s) * SEGMENT_SECONDS
+                    end = run["end"] if run["end"] and s == self.segments(run["id"])[-1] \
+                        else start + SEGMENT_SECONDS
+                    if end > want_start and start <= press_wall:
+                        chosen.append((s, start, run))
+            if not chosen:
+                print("Noch nichts aufgenommen.")
+                return
+            # Nur Durchgänge mit gleichem Codec/Auflösung wie der letzte zusammenfügen
+            last_info = self.run_info(chosen[-1][2]["id"], chosen[-1][0])
+            ids = []
+            for _, _, run in reversed(chosen):
+                if run["id"] in ids:
+                    continue
+                first = self.segments(run["id"])[0]
+                if ids and self.run_info(run["id"], first) != last_info:
+                    break
+                ids.append(run["id"])
+            chosen = [c for c in chosen if c[2]["id"] in ids]
+            segs = [c[0] for c in chosen]
+            offset = max(0.0, want_start - chosen[0][1])
+            # Lücken zwischen Durchgängen (Neustart der Aufnahme) vom Clip abziehen,
+            # damit er trotzdem am Tastendruck endet
+            gaps = 0.0
+            runs_used = [r for r in self.runs if r["id"] in ids]
+            for a, b in zip(runs_used, runs_used[1:]):
+                if a["end"]:
+                    gaps += max(0.0, b["t0"] - max(a["end"], want_start))
+            duration = max(1.0, REPLAY_SECONDS - gaps)
+            if len(runs_used) > 1:
+                print(f"Clip aus {len(runs_used)} Abschnitten (Aufnahme war kurz unterbrochen).")
 
             # Kopien, damit das Aufräumen nichts weglöscht
             work = tempfile.mkdtemp(prefix="replay_save_")
@@ -699,13 +813,13 @@ class Recorder:
                 for c in copies:
                     f.write(f"file '{c.replace(os.sep, '/')}'\n")
 
-            name = datetime.fromtimestamp(self.t0 + press).strftime("Replay_%Y-%m-%d_%H-%M-%S.mp4")
+            name = datetime.fromtimestamp(press_wall).strftime("Replay_%Y-%m-%d_%H-%M-%S.mp4")
             out = os.path.join(OUTPUT_DIR, name)
             r = subprocess.run(
                 [self.ffmpeg, "-hide_banner", "-loglevel", "error", "-y",
                  "-ss", f"{offset:.2f}",  # Input-Seek: springt auf Keyframe davor
                  "-f", "concat", "-safe", "0", "-i", listfile,
-                 "-t", str(REPLAY_SECONDS),
+                 "-t", f"{duration:.2f}",
                  "-c", "copy", "-bsf:a", "aac_adtstoasc",
                  *(["-tag:v", "hvc1"] if self.video_fmt == "hevc" else []),  # HEVC-Kompatibilität
                  "-movflags", "+faststart", out],
@@ -727,7 +841,9 @@ class Recorder:
             self.saving.release()
             self.on_state(False)
 
-    def stop(self):
+    def stop(self, keep_buffer=False):
+        if self.runs and self.runs[-1]["id"] == self.run_id and self.runs[-1]["end"] is None:
+            self.runs[-1]["end"] = time.time()  # Ende dieses Durchgangs merken
         if self.feeder:
             self.feeder.running = False  # Audio-Threads beenden
         if self.proc and self.proc.stdin:
@@ -741,7 +857,8 @@ class Recorder:
                 self.proc.wait(5)
             except subprocess.TimeoutExpired:
                 self.proc.kill()
-        shutil.rmtree(BUFFER_DIR, ignore_errors=True)
+        if not keep_buffer:
+            shutil.rmtree(BUFFER_DIR, ignore_errors=True)
 
 
 def make_icon(color) -> Image.Image:
@@ -849,15 +966,20 @@ def main():
         return
 
     def watchdog():
+        """Aufnahme wieder starten, wenn sie abbricht. Häufigster Grund: ein Spiel
+        wechselt in den Vollbildmodus, dann entzieht Windows kurz den Bildschirmzugriff."""
         while True:
-            time.sleep(2)
-            if rec.restarting or rec.proc.poll() is None:
+            time.sleep(1)
+            if rec.restarting or not icon.visible:
                 continue
-            if icon.visible:
-                print("ffmpeg wurde unerwartet beendet.")
-                message_box(f"Die Aufnahme wurde unerwartet beendet.\nDetails in {LOG_FILE}")
-                quit_app()
-            return
+            if rec.capture_lost:
+                reason = "Bildschirmaufnahme von Windows unterbrochen (z.B. Vollbild-Wechsel)"
+            elif rec.proc.poll() is not None:
+                reason = "ffmpeg wurde unerwartet beendet"
+            else:
+                continue
+            print(f"[{datetime.now():%H:%M:%S}] {reason}, starte Aufnahme neu (Puffer bleibt) ...")
+            rec.recover()
 
     def change_video(setting, value, label):
         """Qualität/Format ändern -> Aufnahme neu starten (im Hintergrund)."""
