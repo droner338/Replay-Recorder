@@ -61,7 +61,7 @@ Der Editor öffnet sich in einem eigenen Fenster und läuft als eigener Prozess,
   - *Genau* kodiert die Auswahl mit der Grafikkarte neu und schneidet bildgenau (ein paar Sekunden Wartezeit).
   - *Schnell* schneidet ohne Neukodieren in unter einer Sekunde, beginnt aber am vorherigen Schlüsselbild (bis zu 2 s früher).
   - Das Ergebnis wird als `..._geschnitten.mp4` neben dem Original gespeichert. Das Original bleibt unverändert.
-- **Auf YouTube hochladen:** Der Titel wird vorgeschlagen (z.B. „Counter-Strike 2 – 10.12.2026 18:00“). Danach öffnet sich die YouTube-Upload-Seite in deinem Browser, die Datei wird im Explorer markiert und der Titel liegt in der Zwischenablage. Datei ins YouTube-Fenster ziehen, Titel mit **Strg+V** einfügen, fertig. Der Upload läuft also über die YouTube-Webseite: Es ist keine Anmeldung im Programm nötig, und Videos können sofort öffentlich sein.
+- **Auf YouTube hochladen:** Der Titel wird vorgeschlagen (z.B. „Counter-Strike 2 – 10.12.2026 18:00“). Danach öffnet sich die YouTube-Upload-Seite in deinem Browser, und im Explorer ist eine Datei markiert, die wie der Titel heißt (im Unterordner `Für YouTube`, als Verknüpfung ohne zusätzlichen Speicherplatz). Datei ins YouTube-Fenster ziehen, fertig: YouTube übernimmt den Dateinamen als Titel. Der Upload läuft also über die YouTube-Webseite: Es ist keine Anmeldung im Programm nötig, und Videos können sofort öffentlich sein.
 
 Der Spielname wird beim Speichern eines Clips aus dem Programm im Vordergrund ermittelt und in `clips.json` gemerkt.
 

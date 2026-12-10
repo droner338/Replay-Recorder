@@ -320,7 +320,7 @@ $("ytBtn").onclick = () => {
     <ol class="steps">
       <li>${wholeClip() ? "Der ganze Clip wird hochgeladen." : `Die Auswahl (${fmt(S.end - S.start)}) wird als neue Datei gespeichert.`}</li>
       <li>Die Upload-Seite von YouTube öffnet sich in deinem Browser, die Datei wird im Explorer markiert.</li>
-      <li>Ziehe die Datei ins YouTube-Fenster. Der Titel liegt in der Zwischenablage: <kbd>Strg</kbd>+<kbd>V</kbd>.</li>
+      <li>Ziehe die Datei ins YouTube-Fenster. Sie heißt wie der Titel, deshalb übernimmt YouTube ihn automatisch.</li>
     </ol>
     <div class="row"><div class="spacer"></div>
       <button id="mNo" class="ghost">Abbrechen</button>
@@ -334,10 +334,11 @@ $("ytBtn").onclick = () => {
     const title = input.value.trim() || S.info.title;
     try {
       const file = wholeClip() ? S.clip : await exportSelection();
-      await api("/api/youtube", { clip: file, title });
+      const res = await api("/api/youtube", { clip: file, title });
       modal(`<h2>Fast geschafft</h2>
-        <p>Ziehe die markierte Datei <b>${esc(file)}</b> aus dem Explorer in das YouTube-Fenster.</p>
-        <p class="muted">Den Titel fügst du dort mit <kbd>Strg</kbd>+<kbd>V</kbd> ein.</p>
+        <p>Ziehe die markierte Datei <b>${esc(res.file || file)}</b> aus dem Explorer in das YouTube-Fenster.</p>
+        <p class="muted">Der Titel wird aus dem Dateinamen übernommen. Sieht er dort anders aus,
+          liegt er zusätzlich in der Zwischenablage: <kbd>Strg</kbd>+<kbd>V</kbd>.</p>
         <div class="row"><div class="spacer"></div><button id="mOk" class="primary">OK</button></div>`);
       $("mOk").onclick = closeModal;
     } catch (e) { closeModal(); toast("Fehler: " + e.message, 7000); }

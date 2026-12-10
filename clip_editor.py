@@ -21,6 +21,7 @@ import json
 import os
 import re
 import secrets
+import shutil
 import subprocess
 import sys
 import threading
@@ -44,6 +45,21 @@ WINDOW_PREFIX = "Replay-Recorder – "  # Fenstertitel (siehe app.js), zum Nach-
 BELOW_NORMAL = 0x00004000  # Export mit niedriger Priorität: Spiel und Aufnahme gehen vor
 NO_WINDOW = subprocess.CREATE_NO_WINDOW
 YOUTUBE_UPLOAD_URL = "https://www.youtube.com/upload"
+UPLOAD_FOLDER = "Für YouTube"  # Unterordner im Replays-Ordner
+
+# In Dateinamen verbotene Zeichen -> ähnlich aussehende erlaubte Zeichen. Bindestriche und
+# Unterstriche macht YouTube beim Übernehmen des Dateinamens zu Leerzeichen, daher auch
+# diese ersetzen (geschützter Bindestrich U+2011, Vollbreiten-Unterstrich).
+_FILENAME_MAP = str.maketrans({
+    ":": "∶", "/": "∕", "\\": "∖", "?": "？", "*": "∗",
+    '"': "”", "<": "‹", ">": "›", "|": "ǀ",
+    "-": "‑", "_": "＿",
+})
+
+
+def title_to_filename(title: str) -> str:
+    name = "".join(ch for ch in str(title) if ord(ch) >= 32).translate(_FILENAME_MAP)
+    return name.strip(" .")[:100]
 
 
 # ---------------------------------------------------------------- Windows-Helfer
@@ -472,15 +488,40 @@ class Editor:
         return any(j["status"] == "running" for j in self.jobs.values())
 
     # ---------- Aktionen
+    def upload_copy(self, path, title):
+        """YouTube nimmt den Dateinamen als Titel. Deshalb eine Datei mit dem Titel als
+        Namen anlegen, als Hardlink (kein zusätzlicher Speicherplatz, Original bleibt)."""
+        folder = os.path.join(self.rr.OUTPUT_DIR, UPLOAD_FOLDER)
+        os.makedirs(folder, exist_ok=True)
+        for old in glob.glob(os.path.join(folder, "*.mp4")):  # alte Upload-Dateien aufräumen
+            try:
+                if time.time() - os.path.getmtime(old) > 24 * 3600:
+                    os.remove(old)  # entfernt nur den Link, nicht den Clip
+            except OSError:
+                pass
+        base = title_to_filename(title) or os.path.splitext(os.path.basename(path))[0]
+        target = os.path.join(folder, base + ".mp4")
+        n = 2
+        while os.path.exists(target) and not os.path.samefile(target, path):
+            target = os.path.join(folder, f"{base} ({n}).mp4")
+            n += 1
+        if not os.path.exists(target):
+            try:
+                os.link(path, target)
+            except OSError:  # z.B. Laufwerk ohne Hardlinks (FAT32/exFAT) -> kopieren
+                shutil.copyfile(path, target)
+        return target
+
     def youtube(self, clip, title):
         path = self.clip_path(clip)
         title = (str(title or "").strip() or os.path.splitext(clip)[0])[:100]
-        set_clipboard(title)
+        upload = self.upload_copy(path, title)
+        set_clipboard(title)  # falls YouTube den Namen doch anders übernimmt
         os.startfile(YOUTUBE_UPLOAD_URL)  # Standardbrowser, dort ist man bei YouTube angemeldet
         time.sleep(0.8)  # Explorer danach öffnen, damit er vor dem Browser liegt
-        reveal_in_explorer(path)
-        print(f"Editor: YouTube-Upload vorbereitet für {clip}")
-        return {"ok": True}
+        reveal_in_explorer(upload)
+        print(f"Editor: YouTube-Upload vorbereitet für {clip} als „{os.path.basename(upload)}“")
+        return {"ok": True, "file": os.path.basename(upload)}
 
     def trash(self, clip):
         path = self.clip_path(clip)
