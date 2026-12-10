@@ -11,7 +11,7 @@ Nimmt im Hintergrund ständig Bildschirm, Systemsound und Mikrofon auf und speic
 - **Noise Gate** fürs Mikro, damit Atmen und Hintergrundgeräusche nicht dauerhaft zu hören sind, mit Einmess-Assistent
 - **Videoqualität** (CQ 18–27) und **Format** (H.264 oder HEVC) im Tray-Menü
 - **Autostart** mit Windows, an- und abschaltbar
-- Benachrichtigung nach jedem gespeicherten Clip
+- Ton und Benachrichtigung nach jedem gespeicherten Clip (über Spielen im Vollbild nur der Ton, damit das Spiel nicht ausgebremst wird)
 - **Nur in der Plus-Variante:** Clip-Editor zum Zuschneiden und Hochladen auf YouTube (siehe unten)
 
 ## Zwei Varianten

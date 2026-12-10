@@ -33,7 +33,7 @@ import soundcard as sc
 from PIL import Image, ImageDraw
 
 APP_NAME = "Replay-Recorder"
-APP_VERSION = "1.2.2"
+APP_VERSION = "1.2.3"
 
 # ============ STANDARD-EINSTELLUNGEN (werden von settings.json überschrieben) ============
 REPLAY_SECONDS = 180          # wie viele Sekunden gespeichert werden
@@ -220,6 +220,25 @@ MOD_NOREPEAT = 0x4000
 WM_HOTKEY = 0x0312
 WM_QUIT = 0x0012
 NO_WINDOW = subprocess.CREATE_NO_WINDOW  # keine schwarzen Konsolenfenster
+BELOW_NORMAL = 0x00004000
+
+
+def run_low_priority(cmd):
+    """ffmpeg mit niedriger Rechen- und Festplatten-Priorität laufen lassen, damit
+    das Spiel beim Speichern nicht ruckelt. Gibt ein CompletedProcess zurück."""
+    proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                            encoding="utf-8", errors="replace",
+                            creationflags=NO_WINDOW | BELOW_NORMAL)
+    try:  # Festplatten-Priorität "niedrig" (ProcessIoPriority = 33, Wert 1)
+        ntdll = ctypes.WinDLL("ntdll")
+        ntdll.NtSetInformationProcess.argtypes = [wt.HANDLE, ctypes.c_int, ctypes.c_void_p,
+                                                  wt.ULONG]
+        prio = wt.ULONG(1)
+        ntdll.NtSetInformationProcess(int(proc._handle), 33, ctypes.byref(prio), 4)
+    except (AttributeError, OSError):
+        pass
+    out, err = proc.communicate()
+    return subprocess.CompletedProcess(cmd, proc.returncode, out, err)
 
 
 RUN_KEY = r"Software\Microsoft\Windows\CurrentVersion\Run"
@@ -376,6 +395,38 @@ def foreground_game() -> str:
     except Exception as e:  # Spielname ist nur ein Extra, darf nie stören
         print(f"Spielerkennung fehlgeschlagen: {e!r}")
         return ""
+
+
+def fullscreen_app() -> bool:
+    """True, wenn das Fenster im Vordergrund seinen ganzen Monitor bedeckt (Spiel im
+    Vollbild). Dann keine Windows-Meldungen zeigen: Sie zwingen das Spiel in einen
+    langsameren Darstellungsmodus, und manche Spiele bleiben danach darin hängen."""
+    try:
+        u32 = ctypes.WinDLL("user32")
+        u32.GetForegroundWindow.restype = wt.HWND
+        u32.MonitorFromWindow.restype = wt.HANDLE
+        u32.MonitorFromWindow.argtypes = [wt.HWND, wt.DWORD]
+        u32.GetMonitorInfoW.argtypes = [wt.HANDLE, ctypes.c_void_p]
+        u32.GetWindowRect.argtypes = [wt.HWND, ctypes.POINTER(wt.RECT)]
+        u32.GetClassNameW.argtypes = [wt.HWND, wt.LPWSTR, ctypes.c_int]
+        hwnd = u32.GetForegroundWindow()
+        if not hwnd:
+            return False
+        cls = ctypes.create_unicode_buffer(32)
+        u32.GetClassNameW(hwnd, cls, 32)
+        if cls.value in ("Progman", "WorkerW", "Shell_TrayWnd"):
+            return False
+        mi = (ctypes.c_long * 10)()  # MONITORINFO: cbSize, rcMonitor, rcWork, dwFlags
+        mi[0] = ctypes.sizeof(mi)
+        if not u32.GetMonitorInfoW(u32.MonitorFromWindow(hwnd, 2), mi):
+            return False
+        if u32.IsZoomed(hwnd):  # maximiertes Fenster (bei ausgeblendeter Taskleiste auch bildfüllend)
+            return False
+        r = wt.RECT()
+        u32.GetWindowRect(hwnd, ctypes.byref(r))
+        return (r.left, r.top, r.right, r.bottom) == tuple(mi[1:5])
+    except Exception:
+        return False
 
 
 def read_clip_meta() -> dict:
@@ -930,12 +981,16 @@ class Recorder:
             if len(runs_used) > 1:
                 print(f"Clip aus {len(runs_used)} Abschnitten (Aufnahme war kurz unterbrochen).")
 
-            # Kopien, damit das Aufräumen nichts weglöscht
+            # Zweite Namen für die Abschnitte (Hardlinks), damit das Aufräumen nichts
+            # weglöscht. Kostet anders als Kopien keinen Plattenzugriff.
             work = tempfile.mkdtemp(prefix="replay_save_")
             copies = []
             for s in segs:
                 dst = os.path.join(work, os.path.basename(s))
-                shutil.copyfile(s, dst)
+                try:
+                    os.link(s, dst)
+                except OSError:
+                    shutil.copyfile(s, dst)
                 copies.append(dst)
             listfile = os.path.join(work, "list.txt")
             with open(listfile, "w", encoding="utf-8") as f:
@@ -944,15 +999,14 @@ class Recorder:
 
             name = datetime.fromtimestamp(press_wall).strftime("Replay_%Y-%m-%d_%H-%M-%S.mp4")
             out = os.path.join(OUTPUT_DIR, name)
-            r = subprocess.run(
+            r = run_low_priority(
                 [self.ffmpeg, "-hide_banner", "-loglevel", "error", "-y",
                  "-ss", f"{offset:.2f}",  # Input-Seek: springt auf Keyframe davor
                  "-f", "concat", "-safe", "0", "-i", listfile,
                  "-t", f"{duration:.2f}",
                  "-c", "copy", "-bsf:a", "aac_adtstoasc",
                  *(["-tag:v", "hvc1"] if self.video_fmt == "hevc" else []),  # HEVC-Kompatibilität
-                 "-movflags", "+faststart", out],
-                capture_output=True, text=True, encoding="utf-8", errors="replace", creationflags=NO_WINDOW)
+                 "-movflags", "+faststart", out])
             shutil.rmtree(work, ignore_errors=True)
             if r.returncode == 0 and os.path.exists(out):
                 mb = os.path.getsize(out) / 1e6
@@ -1069,6 +1123,8 @@ class Indicator(threading.Thread):
         self.error = None
         self.ready = threading.Event()
         self._cache = {}
+        self._shown = None   # zuletzt gezeichnet: (x, y, Größe, speichert)
+        self._ticks = 0
 
     # --- von anderen Threads aus aufrufen ---
     def set_saving(self, saving):
@@ -1181,15 +1237,8 @@ class Indicator(threading.Thread):
         hmon, mi = self._monitor()
         area = mi.rcWork
         fg = u32.GetForegroundWindow()
-        if fg and u32.MonitorFromWindow(fg, 0) == hmon:
-            r = wt.RECT()
-            cls = ctypes.create_unicode_buffer(32)
-            u32.GetClassNameW(fg, cls, 32)
-            u32.GetWindowRect(fg, ctypes.byref(r))
-            m = mi.rcMonitor
-            if (cls.value not in ("Progman", "WorkerW") and r.left <= m.left and r.top <= m.top
-                    and r.right >= m.right and r.bottom >= m.bottom):
-                area = m  # Spiel im Vollbild: ganz in die Ecke, die Taskleiste ist verdeckt
+        if fg and u32.MonitorFromWindow(fg, 0) == hmon and fullscreen_app():
+            area = mi.rcMonitor  # Spiel im Vollbild: ganz in die Ecke, die Taskleiste ist verdeckt
         dpi = ctypes.c_uint(96)
         try:
             ctypes.windll.shcore.GetDpiForMonitor(wt.HANDLE(hmon), 0, ctypes.byref(dpi),
@@ -1203,9 +1252,19 @@ class Indicator(threading.Thread):
     def _update(self):
         u32, gdi = self._u32, self._gdi
         if not (self.visible and SHOW_INDICATOR):
-            u32.ShowWindow(self.hwnd, 0)
+            if self._shown:
+                u32.ShowWindow(self.hwnd, 0)
+                self._shown = None
             return
         x, y, size = self.position()
+        state = (x, y, size, self.saving)
+        self._ticks += 1
+        if state == self._shown:
+            # Nichts geändert: nicht neu zeichnen, nur ab und zu wieder nach ganz oben
+            if self._ticks % 5 == 0:
+                u32.SetWindowPos(self.hwnd, wt.HWND(-1), 0, 0, 0, 0, 0x1 | 0x2 | 0x10)
+            return
+        self._shown = state
         bitmap = self._bitmap(size)
         hdc = gdi.CreateCompatibleDC(None)
         old = gdi.SelectObject(hdc, bitmap)
@@ -1334,7 +1393,12 @@ def main():
 
     combo = "+".join(HOTKEY_MODS + [key_label(HOTKEY)])
     icon = TrayIcon("ReplayRecorder", ICON_REC, f"Replay-Recorder: nimmt auf ({combo} = speichern)")
-    rec.notify = lambda title, text: icon.notify(text, title)
+    def notify(title, text):
+        if fullscreen_app():  # Spiel nicht stören: Ton und Symbol reichen als Rückmeldung
+            return
+        icon.notify(text, title)
+
+    rec.notify = notify
 
     indicator = Indicator()
     indicator.start()
