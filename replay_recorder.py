@@ -33,7 +33,7 @@ import soundcard as sc
 from PIL import Image, ImageDraw
 
 APP_NAME = "Replay-Recorder"
-APP_VERSION = "1.2.1"
+APP_VERSION = "1.2.2"
 
 # ============ STANDARD-EINSTELLUNGEN (werden von settings.json überschrieben) ============
 REPLAY_SECONDS = 180          # wie viele Sekunden gespeichert werden
@@ -579,7 +579,9 @@ class AudioFeeder:
             if not self.running:
                 break
             try:
-                self.pipe.write(pcm.tobytes())
+                data = memoryview(pcm.tobytes())
+                while data:  # ungepufferte Leitung schreibt evtl. nur einen Teil
+                    data = data[self.pipe.write(data) or 0:]
             except (OSError, ValueError):  # Leitung geschlossen (Stop/Neustart)
                 break
             written += need
@@ -770,8 +772,11 @@ class Recorder:
                 "-segment_format", "mpegts", "-reset_timestamps", "0",
                 os.path.join(BUFFER_DIR, f"r{self.run_id:03d}_seg_%06d.ts")]
 
+        # Ton ungepuffert (bufsize=0) übergeben: Mit Puffer kommt er in Schüben an, und
+        # ffmpeg hält dann immer wieder die Bildaufnahme an, bis der Ton aufgeholt hat.
+        # Das sah im Video wie regelmäßige Hänger von 100-200 ms aus.
         self.proc = subprocess.Popen(
-            cmd, stdin=subprocess.PIPE if AUDIO_ON else subprocess.DEVNULL,
+            cmd, bufsize=0, stdin=subprocess.PIPE if AUDIO_ON else subprocess.DEVNULL,
             stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
             creationflags=subprocess.HIGH_PRIORITY_CLASS | NO_WINDOW)
         threading.Thread(target=self._read_stderr, args=(self.proc,), daemon=True).start()
