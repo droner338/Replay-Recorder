@@ -12,3 +12,10 @@ settings.json
 settings.json.kaputt.bak
 recorder.log
 *.lnk
+
+# Clip-Editor (Plus-Variante)
+clips.json
+clips.json.tmp
+editor.json
+editor_cache/
+editor_browser/

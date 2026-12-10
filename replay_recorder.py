@@ -11,6 +11,8 @@ import collections
 import ctypes
 import ctypes.wintypes as wt
 import glob
+import importlib
+import importlib.util
 import json
 import os
 import queue
@@ -31,7 +33,7 @@ import soundcard as sc
 from PIL import Image, ImageDraw
 
 APP_NAME = "Replay-Recorder"
-APP_VERSION = "1.1.1"
+APP_VERSION = "1.2.0"
 
 # ============ STANDARD-EINSTELLUNGEN (werden von settings.json überschrieben) ============
 REPLAY_SECONDS = 180          # wie viele Sekunden gespeichert werden
@@ -63,6 +65,9 @@ DATA_DIR = (os.path.join(os.environ.get("APPDATA", APP_DIR), APP_NAME) if FROZEN
 os.makedirs(DATA_DIR, exist_ok=True)
 LOG_FILE = os.path.join(DATA_DIR, "recorder.log")
 SETTINGS_FILE = os.path.join(DATA_DIR, "settings.json")
+CLIPS_FILE = os.path.join(DATA_DIR, "clips.json")  # Zusatzinfos je Clip (z.B. Spielname)
+# Plus-Variante: Clip-Editor ist mitgeliefert (fehlt in der Standard-Variante)
+EDITOR = importlib.util.find_spec("clip_editor") is not None
 
 # Eigener Pufferordner pro Programmstart (mehrere Instanzen stören sich nicht)
 BUFFER_DIR = os.path.join(tempfile.gettempdir(), f"replay_recorder_buffer_{os.getpid()}")
@@ -299,6 +304,102 @@ def pid_alive(pid: int) -> bool:
         return code.value == 259  # STILL_ACTIVE
     finally:
         k32.CloseHandle(handle)
+
+
+# ---------- Zusatzinfos zu Clips (clips.json) und Spielerkennung ----------
+_clips_lock = threading.Lock()
+
+# Programmname -> lesbarer Spielname (sonst wird der Fenstertitel benutzt)
+KNOWN_GAMES = {
+    "cs2.exe": "Counter-Strike 2", "csgo.exe": "Counter-Strike: Global Offensive",
+    "valorant-win64-shipping.exe": "VALORANT", "r5apex.exe": "Apex Legends",
+    "r5apex_dx12.exe": "Apex Legends", "fortniteclient-win64-shipping.exe": "Fortnite",
+    "league of legends.exe": "League of Legends", "rocketleague.exe": "Rocket League",
+    "overwatch.exe": "Overwatch 2", "dota2.exe": "Dota 2", "gta5.exe": "GTA V",
+    "gta5_enhanced.exe": "GTA V", "rainbowsix.exe": "Rainbow Six Siege",
+    "rainbowsix_vulkan.exe": "Rainbow Six Siege", "pubg-win64-shipping.exe": "PUBG",
+    "cod.exe": "Call of Duty", "eldenring.exe": "Elden Ring", "valheim.exe": "Valheim",
+    "terraria.exe": "Terraria", "javaw.exe": "Minecraft", "minecraft.windows.exe": "Minecraft",
+    "rustclient.exe": "Rust", "deadlock.exe": "Deadlock", "marvel-win64-shipping.exe": "Marvel Rivals",
+    "thefinals.exe": "THE FINALS", "arma3_x64.exe": "Arma 3", "armareforgersteam.exe": "Arma Reforger",
+    "palworld-win64-shipping.exe": "Palworld", "repo.exe": "R.E.P.O.",
+    "dontstarve_steam_x64.exe": "Don't Starve Together", "projectzomboid64.exe": "Project Zomboid",
+}
+# Im Vordergrund, aber sicher kein Spiel -> kein Name
+NOT_GAMES = {
+    "explorer.exe", "msedge.exe", "chrome.exe", "firefox.exe", "opera.exe", "brave.exe",
+    "discord.exe", "spotify.exe", "steam.exe", "steamwebhelper.exe", "code.exe",
+    "searchhost.exe", "shellexperiencehost.exe", "startmenuexperiencehost.exe",
+    "applicationframehost.exe", "taskmgr.exe", "notepad.exe", "replay-recorder.exe",
+    "python.exe", "pythonw.exe", "windowsterminal.exe", "powershell.exe", "cmd.exe",
+    "lockapp.exe", "voicemeeter.exe", "voicemeeterpro.exe", "voicemeeter8x64.exe", "claude.exe",
+}
+
+
+def foreground_game() -> str:
+    """Name des Spiels im Vordergrund (leer, wenn keins erkennbar ist)."""
+    try:
+        u32, k32 = ctypes.WinDLL("user32"), ctypes.WinDLL("kernel32")
+        u32.GetForegroundWindow.restype = wt.HWND
+        hwnd = u32.GetForegroundWindow()
+        if not hwnd:
+            return ""
+        pid = wt.DWORD()
+        u32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+        k32.OpenProcess.restype = wt.HANDLE
+        k32.OpenProcess.argtypes = [wt.DWORD, wt.BOOL, wt.DWORD]
+        handle = k32.OpenProcess(0x1000, False, pid.value)
+        if not handle:
+            return ""
+        try:
+            buf, size = ctypes.create_unicode_buffer(1024), wt.DWORD(1024)
+            k32.QueryFullProcessImageNameW.argtypes = [wt.HANDLE, wt.DWORD, wt.LPWSTR,
+                                                       ctypes.POINTER(wt.DWORD)]
+            if not k32.QueryFullProcessImageNameW(handle, 0, buf, ctypes.byref(size)):
+                return ""
+        finally:
+            k32.CloseHandle.argtypes = [wt.HANDLE]
+            k32.CloseHandle(handle)
+        exe = os.path.basename(buf.value).lower()
+        if exe in KNOWN_GAMES:
+            return KNOWN_GAMES[exe]
+        if not exe or exe in NOT_GAMES:
+            return ""
+        title = ctypes.create_unicode_buffer(256)
+        u32.GetWindowTextW(hwnd, title, 256)
+        return title.value.strip()[:60] or os.path.splitext(exe)[0]
+    except Exception as e:  # Spielname ist nur ein Extra, darf nie stören
+        print(f"Spielerkennung fehlgeschlagen: {e!r}")
+        return ""
+
+
+def read_clip_meta() -> dict:
+    try:
+        with open(CLIPS_FILE, encoding="utf-8-sig") as f:
+            data = json.load(f)
+        return data if isinstance(data, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def update_clip_meta(name, **fields):
+    """Zusatzinfos zu einem Clip speichern (z.B. game="Counter-Strike 2")."""
+    with _clips_lock:
+        data = read_clip_meta()
+        data.setdefault(name, {}).update(fields)
+        tmp = CLIPS_FILE + ".tmp"
+        try:
+            with open(tmp, "w", encoding="utf-8") as f:
+                json.dump(data, f, indent=2, ensure_ascii=False)
+            os.replace(tmp, CLIPS_FILE)
+        except OSError as e:
+            print(f"clips.json konnte nicht gespeichert werden: {e}")
+
+
+def latest_clip():
+    clips = [f for f in glob.glob(os.path.join(OUTPUT_DIR, "*.mp4"))
+             if not f.lower().endswith(".tmp.mp4")]
+    return max(clips, key=os.path.getmtime) if clips else None
 
 
 class RecorderError(Exception):
@@ -751,6 +852,7 @@ class Recorder:
         self.on_state(True)
         try:
             press_wall = time.time()  # Zeitpunkt des Tastendrucks
+            game = foreground_game()  # welches Spiel war gerade im Vordergrund?
             if not self.runs:
                 print("Noch nichts aufgenommen.")
                 return
@@ -829,6 +931,8 @@ class Recorder:
                 mb = os.path.getsize(out) / 1e6
                 print(f"[{datetime.now():%H:%M:%S}] Gespeichert: {out} ({mb:.0f} MB)")
                 winsound.MessageBeep(winsound.MB_OK)
+                if game:
+                    update_clip_meta(name, game=game)
                 self.notify("Replay gespeichert", f"{name} ({mb:.0f} MB)")
             else:
                 print("Speichern fehlgeschlagen:\n" + r.stderr[-2000:])
@@ -1106,6 +1210,23 @@ def main():
         restart_requested.set()
         quit_app()
 
+    def open_editor(clip):
+        """Clip-Editor öffnen (eigener Prozess, stört die Aufnahme nicht)."""
+        def run():
+            try:
+                importlib.import_module("clip_editor").open_editor(sys.modules[__name__], clip)
+            except Exception as e:
+                print(f"Editor konnte nicht geöffnet werden: {e!r}")
+                icon.notify(str(e), "Editor konnte nicht geöffnet werden")
+        threading.Thread(target=run, daemon=True).start()
+
+    def edit_latest(*_):
+        clip = latest_clip()
+        if clip:
+            open_editor(clip)
+        else:
+            icon.notify("Speichere zuerst einen Replay.", "Noch keine Clips")
+
     def edit_settings(*_):
         if not os.path.exists(SETTINGS_FILE):
             save_settings()
@@ -1117,6 +1238,9 @@ def main():
         pystray.MenuItem(f"Letzte {minutes} min speichern ({combo})",
                          lambda *_: threading.Thread(target=rec.save, daemon=True).start(),
                          default=True),  # auch per Doppelklick aufs Symbol
+        pystray.MenuItem("Letzten Clip bearbeiten ...", edit_latest, visible=EDITOR),
+        pystray.MenuItem("Clips ansehen und hochladen ...", lambda *_: open_editor(None),
+                         visible=EDITOR),
         pystray.MenuItem("Replays-Ordner öffnen", lambda *_: os.startfile(OUTPUT_DIR)),
         pystray.Menu.SEPARATOR,
         pystray.MenuItem("Mikrofon-Lautstärke", volume_menu("Mikro", "MIC_VOLUME"),
@@ -1169,7 +1293,12 @@ def main():
 
 if __name__ == "__main__":
     try:
-        main()
+        if "--editor" in sys.argv and EDITOR:  # Clip-Editor (nur Plus-Variante)
+            rest = sys.argv[sys.argv.index("--editor") + 1:]
+            importlib.import_module("clip_editor").run(sys.modules[__name__],
+                                                       rest[0] if rest else None)
+        else:
+            main()
     except Exception:  # unerwarteter Fehler: verständliche Meldung statt Absturzfenster
         import traceback
         details = traceback.format_exc()

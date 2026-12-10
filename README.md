@@ -11,6 +11,16 @@ Nimmt im Hintergrund ständig Bildschirm, Systemsound und Mikrofon auf und speic
 - **Videoqualität** (CQ 18–27) und **Format** (H.264 oder HEVC) im Tray-Menü
 - **Autostart** mit Windows, an- und abschaltbar
 - Benachrichtigung nach jedem gespeicherten Clip
+- **Nur in der Plus-Variante:** Clip-Editor zum Zuschneiden und Hochladen auf YouTube (siehe unten)
+
+## Zwei Varianten
+
+| Variante | Datei | Inhalt |
+|---|---|---|
+| **Standard** | `Replay-Recorder-Setup-<Version>.exe` | Aufnahme und Speichern |
+| **Plus** | `Replay-Recorder-Plus-Setup-<Version>.exe` | zusätzlich Clip-Übersicht, Zuschneiden und Hochladen auf YouTube |
+
+Beide installieren sich an dieselbe Stelle. Wer später die andere Variante installiert, ersetzt damit die vorhandene. Die Einstellungen bleiben erhalten.
 
 ## Voraussetzungen
 
@@ -24,7 +34,7 @@ Nimmt im Hintergrund ständig Bildschirm, Systemsound und Mikrofon auf und speic
 
 ## Installation
 
-1. Unter **Releases** die Datei `Replay-Recorder-Setup-<Version>.exe` herunterladen.
+1. Unter **Releases** die gewünschte Variante herunterladen (siehe oben).
 2. Ausführen. Admin-Rechte sind nicht nötig, installiert wird nach `%LOCALAPPDATA%\Programs\Replay-Recorder`.
 3. Ist ffmpeg noch nicht installiert, die Option „ffmpeg installieren“ angehakt lassen.
 
@@ -37,8 +47,23 @@ Deinstallieren geht über *Einstellungen → Apps → Installierte Apps → Repl
 | Letzte 3 Minuten speichern | **Druck**-Taste (oder Doppelklick aufs Tray-Symbol) |
 | Clips ansehen | Tray-Menü → *Replays-Ordner öffnen* (Standard: `Videos\Replays`) |
 | Beenden | Tray-Menü → *Beenden* oder **Strg+Alt+F10** |
+| Clip zuschneiden (Plus) | Tray-Menü → *Letzten Clip bearbeiten ...* |
+| Alle Clips ansehen (Plus) | Tray-Menü → *Clips ansehen und hochladen ...* |
 
 Das Tray-Symbol ist **rot**, während aufgenommen wird, und **orange**, während ein Clip gespeichert wird. Beim Speichern wartet das Programm bis zu 10 Sekunden, bis die letzten Sekunden fertig geschrieben sind. Dafür endet der Clip genau beim Tastendruck.
+
+## Clip-Editor (Plus)
+
+Der Editor öffnet sich in einem eigenen Fenster und läuft als eigener Prozess, damit die Aufnahme nie gestört wird.
+
+- **Übersicht:** alle Clips mit Vorschaubild, Spielname, Datum, Länge und Größe; *Ordner* zeigt die Datei im Explorer, *Löschen* verschiebt sie in den Papierkorb.
+- **Zuschneiden:** Die gelben Griffe in der Zeitleiste ziehen oder mit **I** und **O** Anfang und Ende an der aktuellen Stelle setzen. Leertaste = Start/Pause, ← → = 1 Sekunde, Umschalt + ← → = 1 Bild.
+  - *Genau* kodiert die Auswahl mit der Grafikkarte neu und schneidet bildgenau (ein paar Sekunden Wartezeit).
+  - *Schnell* schneidet ohne Neukodieren in unter einer Sekunde, beginnt aber am vorherigen Schlüsselbild (bis zu 2 s früher).
+  - Das Ergebnis wird als `..._geschnitten.mp4` neben dem Original gespeichert. Das Original bleibt unverändert.
+- **Auf YouTube hochladen:** Der Titel wird vorgeschlagen (z.B. „Counter-Strike 2 – 10.12.2026 18:00“). Danach öffnet sich die YouTube-Upload-Seite in deinem Browser, die Datei wird im Explorer markiert und der Titel liegt in der Zwischenablage. Datei ins YouTube-Fenster ziehen, Titel mit **Strg+V** einfügen, fertig. Der Upload läuft also über die YouTube-Webseite: Es ist keine Anmeldung im Programm nötig, und Videos können sofort öffentlich sein.
+
+Der Spielname wird beim Speichern eines Clips aus dem Programm im Vordergrund ermittelt und in `clips.json` gemerkt.
 
 ## Einstellungen
 
@@ -65,7 +90,7 @@ winget install JRSoftware.InnoSetup
 .venv\Scripts\python.exe build.py
 ```
 
-Ergebnis: `dist\installer\Replay-Recorder-Setup-<Version>.exe`. Die Versionsnummer steht in `replay_recorder.py` (`APP_VERSION`).
+Ergebnis: `dist\installer\Replay-Recorder-Setup-<Version>.exe` und `Replay-Recorder-Plus-Setup-<Version>.exe` (nur eine Variante: `build.py standard` bzw. `build.py plus`). Die Versionsnummer steht in `replay_recorder.py` (`APP_VERSION`).
 
 Zum Entwickeln lässt sich das Skript auch direkt starten: `Replay-Recorder (Fehlersuche mit Konsole).bat` zeigt alle Ausgaben in einer Konsole. `make_exe.py` erzeugt `.venv\Scripts\Replay-Recorder.exe`, damit Windows auch beim Starten als Skript „Replay-Recorder“ statt „Python“ anzeigt.
 
@@ -74,4 +99,5 @@ Zum Entwickeln lässt sich das Skript auch direkt starten: `Replay-Recorder (Feh
 - Video: `ffmpeg` mit `ddagrab` (Desktop Duplication) → `*_nvenc` / `*_amf` / `*_qsv` / `libx264`, 10-Sekunden-Segmente im Temp-Ordner als Ringpuffer. Beim Start wird mit einem kurzen Test-Encode ermittelt, welcher Encoder funktioniert. Welcher es geworden ist, steht im Tray-Menü unter „Encoder“.
 - Wechselt ein Spiel in den Vollbildmodus oder ändert die Auflösung, bricht Windows die Bildschirmaufnahme kurz ab. Der Replay-Recorder erkennt das, startet die Aufnahme in etwa 1 s neu und behält dabei den bisherigen Puffer. Gespeicherte Clips werden aus den Abschnitten nahtlos zusammengesetzt.
 - Audio: WASAPI-Loopback des Standard-Ausgabegeräts + Mikrofon über [SoundCard](https://github.com/bastibe/SoundCard), in Python gemischt und an ffmpeg übergeben
+- Clip-Editor (Plus): `clip_editor.py` startet einen lokalen Server (nur `127.0.0.1`, mit zufälligem Token) und zeigt die Oberfläche aus `editor_ui/` in einem Microsoft-Edge-App-Fenster. Die Standard-Variante enthält beides nicht.
 - Tray: [pystray](https://github.com/moses-palmer/pystray), Tasten global über `RegisterHotKey`

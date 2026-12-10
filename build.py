@@ -1,10 +1,13 @@
 """
-Baut den Replay-Recorder komplett:
-  1. dist\\Replay-Recorder\\Replay-Recorder.exe  (eigenständig, PyInstaller)
-  2. dist\\installer\\Replay-Recorder-Setup-<Version>.exe  (Inno Setup)
+Baut den Replay-Recorder in zwei Varianten:
+  - standard: nur Aufnahme      -> dist\\installer\\Replay-Recorder-Setup-<Version>.exe
+  - plus:     mit Clip-Editor   -> dist\\installer\\Replay-Recorder-Plus-Setup-<Version>.exe
+              (Schneiden + Hochladen auf YouTube)
+Die Programmdateien liegen in dist\\<variante>\\Replay-Recorder\\.
 
 Aufruf:
-    .venv\\Scripts\\python.exe build.py
+    .venv\\Scripts\\python.exe build.py            (beide Varianten)
+    .venv\\Scripts\\python.exe build.py plus       (nur eine)
 Voraussetzung: Inno Setup 6 (winget install JRSoftware.InnoSetup)
 """
 
@@ -61,29 +64,43 @@ def find_iscc():
     sys.exit("Inno Setup (ISCC.exe) nicht gefunden: winget install JRSoftware.InnoSetup")
 
 
-def main():
-    version = app_version()
-    print(f"== {NAME} {version} ==")
-    os.makedirs(BUILD, exist_ok=True)
+VARIANTS = ("standard", "plus")
 
-    import PyInstaller.__main__
-    PyInstaller.__main__.run([
+
+def build(variant, version, version_file):
+    print(f"\n== {NAME} {version} ({variant}) ==")
+    args = [
+        sys.executable, "-m", "PyInstaller",
         "--noconfirm", "--clean", "--windowed",
         "--name", NAME,
         "--icon", os.path.join(HERE, "recorder.ico"),
-        "--version-file", write_version_file(version),
+        "--version-file", version_file,
         "--collect-data", "soundcard",          # cffi-Header der Audio-Bibliothek
         "--hidden-import", "pystray._win32",    # Tray-Backend wird dynamisch geladen
-        "--distpath", DIST,
-        "--workpath", os.path.join(BUILD, "pyinstaller"),
-        "--specpath", BUILD,
-        os.path.join(HERE, "replay_recorder.py"),
-    ])
+        "--distpath", os.path.join(DIST, variant),
+        "--workpath", os.path.join(BUILD, "pyinstaller", variant),
+        "--specpath", os.path.join(BUILD, variant),
+    ]
+    if variant == "plus":  # Clip-Editor mitliefern
+        args += ["--hidden-import", "clip_editor",
+                 "--add-data", f"{os.path.join(HERE, 'editor_ui')}{os.pathsep}editor_ui"]
+    else:  # Standard: Editor ausdrücklich weglassen
+        args += ["--exclude-module", "clip_editor"]
+    subprocess.run(args + [os.path.join(HERE, "replay_recorder.py")], check=True, cwd=HERE)
 
-    subprocess.run([find_iscc(), f"/DAppVersion={version}",
+    subprocess.run([find_iscc(), f"/DAppVersion={version}", f"/DVariant={variant}",
                     os.path.join(HERE, "installer", "ReplayRecorder.iss")], check=True)
+
+
+def main():
+    variants = [v for v in sys.argv[1:] if v in VARIANTS] or list(VARIANTS)
+    version = app_version()
+    os.makedirs(BUILD, exist_ok=True)
+    version_file = write_version_file(version)
+    for variant in variants:
+        build(variant, version, version_file)
     print("\nFertig:")
-    for f in glob.glob(os.path.join(DIST, "installer", "*.exe")):
+    for f in glob.glob(os.path.join(DIST, "installer", f"*-{version}.exe")):
         print(f"  {f}  ({os.path.getsize(f) / 1e6:.0f} MB)")
 
 

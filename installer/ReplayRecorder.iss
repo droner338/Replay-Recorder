@@ -1,8 +1,19 @@
-; Inno-Setup-Skript für den Replay-Recorder.
+﻿; Inno-Setup-Skript für den Replay-Recorder.
 ; Wird von build.py aufgerufen (ISCC.exe /DAppVersion=x.y.z ReplayRecorder.iss).
 
 #ifndef AppVersion
   #define AppVersion "1.0.0"
+#endif
+#ifndef Variant
+  #define Variant "standard"
+#endif
+; Zwei Varianten mit gleicher AppId: eine ersetzt beim Installieren die andere
+#if Variant == "plus"
+  #define Edition " Plus"
+  #define SetupBase "Replay-Recorder-Plus-Setup-"
+#else
+  #define Edition ""
+  #define SetupBase "Replay-Recorder-Setup-"
 #endif
 #define AppName "Replay-Recorder"
 #define AppExe "Replay-Recorder.exe"
@@ -13,16 +24,16 @@
 AppId={{6F1C2B7E-4E0B-4C8E-9A51-3D2B8F0C7A14}
 AppName={#AppName}
 AppVersion={#AppVersion}
-AppVerName={#AppName} {#AppVersion}
+AppVerName={#AppName}{#Edition} {#AppVersion}
 ; Installation nur für den aktuellen Benutzer -> keine Admin-Rechte nötig
 PrivilegesRequired=lowest
 DefaultDirName={localappdata}\Programs\{#AppName}
 DisableProgramGroupPage=yes
 OutputDir=..\dist\installer
-OutputBaseFilename=Replay-Recorder-Setup-{#AppVersion}
+OutputBaseFilename={#SetupBase}{#AppVersion}
 SetupIconFile=..\recorder.ico
 UninstallDisplayIcon={app}\{#AppExe}
-UninstallDisplayName={#AppName}
+UninstallDisplayName={#AppName}{#Edition}
 Compression=lzma2/max
 SolidCompression=yes
 WizardStyle=modern
@@ -40,8 +51,12 @@ Name: "desktopicon"; Description: "Desktop-Verknüpfung erstellen"; Flags: unche
 Name: "autostart"; Description: "Automatisch mit Windows starten"
 Name: "ffmpeg"; Description: "ffmpeg installieren (für die Aufnahme nötig, über winget; dabei werden die Lizenzbedingungen von winget und ffmpeg akzeptiert)"; Check: not FfmpegFound
 
+[InstallDelete]
+; Programmteile der vorherigen Version/Variante entfernen (z.B. Editor beim Wechsel auf Standard)
+Type: filesandordirs; Name: "{app}\_internal"
+
 [Files]
-Source: "..\dist\Replay-Recorder\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
+Source: "..\dist\{#Variant}\Replay-Recorder\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
 
 [Icons]
 Name: "{autoprograms}\{#AppName}"; Filename: "{app}\{#AppExe}"
@@ -54,6 +69,11 @@ Root: HKCU; Subkey: "{#RunKey}"; ValueType: string; ValueName: "ReplayRecorder";
 [Run]
 Filename: "winget.exe"; Parameters: "install --id Gyan.FFmpeg -e --accept-source-agreements --accept-package-agreements"; StatusMsg: "ffmpeg wird installiert ..."; Tasks: ffmpeg; Flags: waituntilterminated
 Filename: "{app}\{#AppExe}"; Description: "{#AppName} jetzt starten"; Flags: nowait postinstall skipifsilent
+
+[UninstallDelete]
+; Zwischenspeicher des Clip-Editors (Vorschaubilder, Browser-Profil); Clips bleiben erhalten
+Type: filesandordirs; Name: "{userappdata}\{#AppName}\editor_cache"
+Type: filesandordirs; Name: "{userappdata}\{#AppName}\editor_browser"
 
 [UninstallRun]
 Filename: "taskkill.exe"; Parameters: "/IM {#AppExe} /F"; Flags: runhidden; RunOnceId: "StopApp"

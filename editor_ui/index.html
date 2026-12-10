@@ -1,0 +1,82 @@
+<!doctype html>
+<html lang="de">
+<head>
+  <meta charset="utf-8">
+  <title>Replay-Recorder – Clips</title>
+  <link rel="icon" href="favicon.png">
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <header>
+    <div class="brand"><span class="logo"></span>Replay-Recorder</div>
+    <button id="navClips" class="ghost">Alle Clips</button>
+    <div class="spacer"></div>
+    <button id="openFolder" class="ghost">Replays-Ordner öffnen</button>
+  </header>
+
+  <main>
+    <section id="viewClips">
+      <div class="toolbar">
+        <h1>Clips</h1>
+        <span id="clipStats" class="muted"></span>
+      </div>
+      <div id="clipGrid" class="grid"></div>
+      <p id="noClips" class="empty" hidden>Noch keine Clips. Speichere im Spiel einen Replay, dann erscheint er hier.</p>
+    </section>
+
+    <section id="viewEdit" hidden>
+      <div class="toolbar">
+        <button id="back" class="ghost">← Alle Clips</button>
+        <h1 id="clipTitle"></h1>
+        <span id="clipMeta" class="muted"></span>
+      </div>
+
+      <div class="player">
+        <video id="video" preload="auto"></video>
+        <div id="videoNote" class="note" hidden></div>
+      </div>
+
+      <div class="controls">
+        <button id="play" class="round" title="Abspielen / Pause (Leertaste)">▶</button>
+        <span id="time" class="time"></span>
+        <div class="spacer"></div>
+        <span class="muted">Auswahl</span>
+        <span id="selInfo" class="time strong"></span>
+      </div>
+
+      <div id="timeline" class="timeline" title="Klicken zum Springen, Griffe ziehen zum Zuschneiden">
+        <div id="strip" class="strip"></div>
+        <div id="shadeL" class="shade"></div>
+        <div id="shadeR" class="shade"></div>
+        <div id="sel" class="sel"></div>
+        <div id="hStart" class="handle start" title="Anfang"></div>
+        <div id="hEnd" class="handle end" title="Ende"></div>
+        <div id="playhead" class="playhead"></div>
+      </div>
+
+      <div class="actions">
+        <button id="setStart">Anfang hier <kbd>I</kbd></button>
+        <button id="setEnd">Ende hier <kbd>O</kbd></button>
+        <button id="playSel">Auswahl abspielen</button>
+        <button id="resetSel" class="ghost">Zurücksetzen</button>
+        <div class="spacer"></div>
+        <label class="mode">Schnitt
+          <select id="mode">
+            <option value="exact">Genau (bildgenau, dauert etwas)</option>
+            <option value="fast">Schnell (verlustfrei, auf ca. 2 s genau)</option>
+          </select>
+        </label>
+      </div>
+      <div class="actions end">
+        <button id="exportBtn">Als neue Datei speichern</button>
+        <button id="ytBtn" class="primary">Auf YouTube hochladen</button>
+      </div>
+      <p class="hint muted">Leertaste: Start/Pause · ← →: 1 Sekunde · Umschalt + ← →: 1 Bild · I / O: Anfang / Ende setzen</p>
+    </section>
+  </main>
+
+  <div id="modal" class="modal" hidden><div id="modalBox" class="box"></div></div>
+  <div id="toast" class="toast" hidden></div>
+  <script src="app.js"></script>
+</body>
+</html>
