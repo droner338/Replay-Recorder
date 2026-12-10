@@ -93,7 +93,7 @@ CONFIG = {
     "mic_name": ("MIC_NAME", str, 'Leer = Standard-Mikrofon, sonst ein Teil des Gerätenamens, z.B. "Headset"'),
     "mic_volume": ("MIC_VOLUME", float, "Lautstärke Mikrofon (1.0 = 100 %), auch im Tray-Menü"),
     "mic_gate_db": ("MIC_GATE_DB", "gate", "Noise Gate in dB (z.B. -45), null = aus, auch im Tray-Menü"),
-    "show_indicator": ("SHOW_INDICATOR", bool, "Kleines Aufnahme-Symbol unten rechts im Bild anzeigen, ist im Video nicht zu sehen (true/false), auch im Tray-Menü"),
+    "show_indicator": ("SHOW_INDICATOR", bool, "Kleines Aufnahme-Symbol unten rechts im Bild anzeigen, ist im Video nicht zu sehen und versteckt sich über Spielen im Vollbild (true/false), auch im Tray-Menü"),
     "output_dir": ("OUTPUT_DIR", str, "Ordner für die gespeicherten Clips"),
     "autostart_delay": ("AUTOSTART_DELAY", int, "Wartezeit in Sekunden beim Start mit Windows"),
 }
@@ -397,8 +397,8 @@ def foreground_game() -> str:
         return ""
 
 
-def fullscreen_app() -> bool:
-    """True, wenn das Fenster im Vordergrund seinen ganzen Monitor bedeckt (Spiel im
+def fullscreen_app(hwnd=None) -> bool:
+    """True, wenn das Fenster (Standard: das im Vordergrund) seinen ganzen Monitor bedeckt (Spiel im
     Vollbild). Dann keine Windows-Meldungen zeigen: Sie zwingen das Spiel in einen
     langsameren Darstellungsmodus, und manche Spiele bleiben danach darin hängen."""
     try:
@@ -409,7 +409,7 @@ def fullscreen_app() -> bool:
         u32.GetMonitorInfoW.argtypes = [wt.HANDLE, ctypes.c_void_p]
         u32.GetWindowRect.argtypes = [wt.HWND, ctypes.POINTER(wt.RECT)]
         u32.GetClassNameW.argtypes = [wt.HWND, wt.LPWSTR, ctypes.c_int]
-        hwnd = u32.GetForegroundWindow()
+        hwnd = hwnd or u32.GetForegroundWindow()
         if not hwnd:
             return False
         cls = ctypes.create_unicode_buffer(32)
@@ -1106,7 +1106,8 @@ class _BLENDFUNCTION(ctypes.Structure):
 
 
 class Indicator(threading.Thread):
-    """Kleines Aufnahme-Symbol unten rechts auf dem aufgenommenen Monitor.
+    """Kleines Aufnahme-Symbol unten rechts auf dem aufgenommenen Monitor. Über Spielen
+    im Vollbild wird es automatisch versteckt (siehe position()).
 
     Das Fenster ist für Bildschirmaufnahmen gesperrt (WDA_EXCLUDEFROMCAPTURE, ab Windows 10
     2004): Man sieht es am Bildschirm, im Video ist an der Stelle das Bild darunter. Klicks
@@ -1162,6 +1163,10 @@ class Indicator(threading.Thread):
         u32.SetTimer.argtypes = [wt.HWND, ctypes.c_size_t, wt.UINT, ctypes.c_void_p]
         u32.DestroyWindow.argtypes = [wt.HWND]
         u32.GetForegroundWindow.restype = wt.HWND
+        u32.WindowFromPoint.restype = wt.HWND
+        u32.WindowFromPoint.argtypes = [wt.POINT]
+        u32.GetAncestor.restype = wt.HWND
+        u32.GetAncestor.argtypes = [wt.HWND, wt.UINT]
         u32.MonitorFromWindow.restype = wt.HANDLE
         u32.MonitorFromWindow.argtypes = [wt.HWND, wt.DWORD]
         u32.GetMonitorInfoW.argtypes = [wt.HANDLE, ctypes.POINTER(_MONITORINFO)]
@@ -1232,13 +1237,20 @@ class Indicator(threading.Thread):
         return infos[MONITOR] if 0 <= MONITOR < len(infos) else infos[0]
 
     def position(self):
-        """(x, y, Größe) für das Symbol."""
+        """(x, y, Größe) für das Symbol, oder None, wenn ein Spiel im Vollbild vorne ist.
+        Dann muss das Symbol weg: Jedes Fenster über einem Vollbild-Spiel zwingt Windows
+        in einen langsameren Darstellungsmodus (gemessen mit PresentMon in Valheim:
+        ca. 220 statt 22 fps, "Composed: Flip" statt "Hardware: Independent Flip")."""
         u32 = self._u32
         hmon, mi = self._monitor()
         area = mi.rcWork
-        fg = u32.GetForegroundWindow()
-        if fg and u32.MonitorFromWindow(fg, 0) == hmon and fullscreen_app():
-            area = mi.rcMonitor  # Spiel im Vollbild: ganz in die Ecke, die Taskleiste ist verdeckt
+        # Welches Fenster liegt oben auf dem aufgenommenen Monitor? (Nicht nur das im
+        # Vordergrund: Bei zwei Monitoren kann das Spiel vorne liegen, ohne aktiv zu sein.)
+        m = mi.rcMonitor
+        top = u32.WindowFromPoint(wt.POINT((m.left + m.right) // 2, (m.top + m.bottom) // 2))
+        top = u32.GetAncestor(top, 2) if top else None  # GA_ROOT
+        if top and fullscreen_app(top):
+            return None
         dpi = ctypes.c_uint(96)
         try:
             ctypes.windll.shcore.GetDpiForMonitor(wt.HANDLE(hmon), 0, ctypes.byref(dpi),
@@ -1256,7 +1268,13 @@ class Indicator(threading.Thread):
                 u32.ShowWindow(self.hwnd, 0)
                 self._shown = None
             return
-        x, y, size = self.position()
+        pos = self.position()
+        if pos is None:  # Vollbild-Spiel vorne: Symbol weg, damit das Spiel schnell bleibt
+            if self._shown:
+                u32.ShowWindow(self.hwnd, 0)
+                self._shown = None
+            return
+        x, y, size = pos
         state = (x, y, size, self.saving)
         self._ticks += 1
         if state == self._shown:
@@ -1394,7 +1412,13 @@ def main():
     combo = "+".join(HOTKEY_MODS + [key_label(HOTKEY)])
     icon = TrayIcon("ReplayRecorder", ICON_REC, f"Replay-Recorder: nimmt auf ({combo} = speichern)")
     def notify(title, text):
-        if fullscreen_app():  # Spiel nicht stören: Ton und Symbol reichen als Rückmeldung
+        # Spiel nicht stören: Ton und Symbol reichen als Rückmeldung. Auch wenn das Spiel
+        # gerade nicht aktiv ist, aber den aufgenommenen Monitor füllt (zwei Monitore).
+        try:
+            covered = bool(indicator.hwnd) and indicator.position() is None
+        except Exception:
+            covered = False
+        if fullscreen_app() or covered:
             return
         icon.notify(text, title)
 
@@ -1652,7 +1676,7 @@ def main():
         pystray.MenuItem(lambda item: f"Encoder: {ENCODERS[rec.backend][0]}"
                          if rec.backend else "Encoder: -", None, enabled=False),
         pystray.Menu.SEPARATOR,
-        pystray.MenuItem("Aufnahme-Symbol im Bild (nicht im Video)", toggle_indicator,
+        pystray.MenuItem("Aufnahme-Symbol (nicht über Vollbild-Spielen)", toggle_indicator,
                          checked=lambda item: SHOW_INDICATOR,
                          enabled=lambda item: not indicator.error),
         pystray.MenuItem("Einstellungen bearbeiten", edit_settings),
