@@ -93,7 +93,7 @@ CONFIG = {
     "mic_name": ("MIC_NAME", str, 'Leer = Standard-Mikrofon, sonst ein Teil des Gerätenamens, z.B. "Headset"'),
     "mic_volume": ("MIC_VOLUME", float, "Lautstärke Mikrofon (1.0 = 100 %), auch im Tray-Menü"),
     "mic_gate_db": ("MIC_GATE_DB", "gate", "Noise Gate in dB (z.B. -45), null = aus, auch im Tray-Menü"),
-    "show_indicator": ("SHOW_INDICATOR", bool, "Kleines Aufnahme-Symbol unten rechts im Bild anzeigen, ist im Video nicht zu sehen und versteckt sich über Spielen im Vollbild (true/false), auch im Tray-Menü"),
+    "show_indicator": ("SHOW_INDICATOR", bool, "Kleines Aufnahme-Symbol unten rechts im Bild anzeigen, ist im Video nicht zu sehen und erscheint über Spielen im Vollbild nur kurz (true/false), auch im Tray-Menü"),
     "output_dir": ("OUTPUT_DIR", str, "Ordner für die gespeicherten Clips"),
     "autostart_delay": ("AUTOSTART_DELAY", int, "Wartezeit in Sekunden beim Start mit Windows"),
 }
@@ -1107,13 +1107,14 @@ class _BLENDFUNCTION(ctypes.Structure):
 
 class Indicator(threading.Thread):
     """Kleines Aufnahme-Symbol unten rechts auf dem aufgenommenen Monitor. Über Spielen
-    im Vollbild wird es automatisch versteckt (siehe position()).
+    im Vollbild nur kurz: beim Wechsel ins Spiel und beim Speichern (siehe position()).
 
     Das Fenster ist für Bildschirmaufnahmen gesperrt (WDA_EXCLUDEFROMCAPTURE, ab Windows 10
     2004): Man sieht es am Bildschirm, im Video ist an der Stelle das Bild darunter. Klicks
     gehen durch das Fenster hindurch, und es nimmt dem Spiel nie den Fokus weg."""
 
     SIZE, MARGIN = 14, 6          # in Pixeln bei 100 % Skalierung
+    FLASH = 3.0                   # Sekunden sichtbar über Vollbild-Spielen
     WM_APP_STATE, WM_APP_QUIT = 0x8001, 0x8002
 
     def __init__(self):
@@ -1126,9 +1127,13 @@ class Indicator(threading.Thread):
         self._cache = {}
         self._shown = None   # zuletzt gezeichnet: (x, y, Größe, speichert)
         self._ticks = 0
+        self._full = None         # Vollbild-Fenster auf dem aufgenommenen Monitor
+        self._flash_until = 0.0   # bis dahin auch über Vollbild-Spielen zeigen
 
     # --- von anderen Threads aus aufrufen ---
     def set_saving(self, saving):
+        if saving:  # Tastendruck bestätigen, auch über Vollbild-Spielen (kurz)
+            self._flash_until = time.monotonic() + self.FLASH
         self.saving = saving
         self._post(self.WM_APP_STATE)
 
@@ -1161,6 +1166,7 @@ class Indicator(threading.Thread):
         u32.SetWindowDisplayAffinity.argtypes = [wt.HWND, wt.DWORD]
         u32.ShowWindow.argtypes = [wt.HWND, ctypes.c_int]
         u32.SetTimer.argtypes = [wt.HWND, ctypes.c_size_t, wt.UINT, ctypes.c_void_p]
+        u32.KillTimer.argtypes = [wt.HWND, ctypes.c_size_t]
         u32.DestroyWindow.argtypes = [wt.HWND]
         u32.GetForegroundWindow.restype = wt.HWND
         u32.WindowFromPoint.restype = wt.HWND
@@ -1237,10 +1243,13 @@ class Indicator(threading.Thread):
         return infos[MONITOR] if 0 <= MONITOR < len(infos) else infos[0]
 
     def position(self):
-        """(x, y, Größe) für das Symbol, oder None, wenn ein Spiel im Vollbild vorne ist.
-        Dann muss das Symbol weg: Jedes Fenster über einem Vollbild-Spiel zwingt Windows
-        in einen langsameren Darstellungsmodus (gemessen mit PresentMon in Valheim:
-        ca. 220 statt 22 fps, "Composed: Flip" statt "Hardware: Independent Flip")."""
+        """(x, y, Größe, Vollbild-Fenster oder None) für das Symbol.
+
+        Über einem Vollbild-Spiel darf das Symbol nur kurz zu sehen sein: Jedes Fenster
+        darüber zwingt Windows in einen langsameren Darstellungsmodus (gemessen mit
+        PresentMon in Valheim: ca. 22 statt 220 fps, "Composed: Flip" statt "Hardware:
+        Independent Flip"). Eigene Hardware-Ebenen (MPO), die das vermeiden würden,
+        bieten viele Monitore/Treiber nicht an."""
         u32 = self._u32
         hmon, mi = self._monitor()
         area = mi.rcWork
@@ -1249,8 +1258,9 @@ class Indicator(threading.Thread):
         m = mi.rcMonitor
         top = u32.WindowFromPoint(wt.POINT((m.left + m.right) // 2, (m.top + m.bottom) // 2))
         top = u32.GetAncestor(top, 2) if top else None  # GA_ROOT
-        if top and fullscreen_app(top):
-            return None
+        full = top if top and fullscreen_app(top) else None
+        if full:
+            area = m  # ganz in die Ecke, die Taskleiste ist verdeckt
         dpi = ctypes.c_uint(96)
         try:
             ctypes.windll.shcore.GetDpiForMonitor(wt.HANDLE(hmon), 0, ctypes.byref(dpi),
@@ -1259,7 +1269,11 @@ class Indicator(threading.Thread):
             pass
         scale = dpi.value / 96
         size, margin = round(self.SIZE * scale), round(self.MARGIN * scale)
-        return area.right - margin - size, area.bottom - margin - size, size
+        return area.right - margin - size, area.bottom - margin - size, size, full
+
+    def game_on_monitor(self):
+        """True, wenn gerade ein Vollbild-Spiel den aufgenommenen Monitor füllt."""
+        return bool(self.hwnd) and bool(self.position()[3])
 
     def _update(self):
         u32, gdi = self._u32, self._gdi
@@ -1268,13 +1282,21 @@ class Indicator(threading.Thread):
                 u32.ShowWindow(self.hwnd, 0)
                 self._shown = None
             return
-        pos = self.position()
-        if pos is None:  # Vollbild-Spiel vorne: Symbol weg, damit das Spiel schnell bleibt
-            if self._shown:
-                u32.ShowWindow(self.hwnd, 0)
-                self._shown = None
-            return
-        x, y, size = pos
+        x, y, size, full = self.position()
+        now = time.monotonic()
+        if full != self._full:  # Spiel ist gerade ins Vollbild gekommen -> kurz zeigen
+            self._full = full
+            if full:
+                self._flash_until = now + self.FLASH
+        if full:
+            if now >= self._flash_until:  # Zeit um: weg, damit das Spiel schnell bleibt
+                u32.KillTimer(self.hwnd, 2)
+                if self._shown:
+                    u32.ShowWindow(self.hwnd, 0)
+                    self._shown = None
+                return
+            # pünktlich wieder ausblenden (der Sekundentakt wäre bis zu 1 s zu spät)
+            u32.SetTimer(self.hwnd, 2, int((self._flash_until - now) * 1000) + 20, None)
         state = (x, y, size, self.saving)
         self._ticks += 1
         if state == self._shown:
@@ -1415,7 +1437,7 @@ def main():
         # Spiel nicht stören: Ton und Symbol reichen als Rückmeldung. Auch wenn das Spiel
         # gerade nicht aktiv ist, aber den aufgenommenen Monitor füllt (zwei Monitore).
         try:
-            covered = bool(indicator.hwnd) and indicator.position() is None
+            covered = indicator.game_on_monitor()
         except Exception:
             covered = False
         if fullscreen_app() or covered:
@@ -1676,7 +1698,7 @@ def main():
         pystray.MenuItem(lambda item: f"Encoder: {ENCODERS[rec.backend][0]}"
                          if rec.backend else "Encoder: -", None, enabled=False),
         pystray.Menu.SEPARATOR,
-        pystray.MenuItem("Aufnahme-Symbol (nicht über Vollbild-Spielen)", toggle_indicator,
+        pystray.MenuItem("Aufnahme-Symbol (im Vollbild nur kurz)", toggle_indicator,
                          checked=lambda item: SHOW_INDICATOR,
                          enabled=lambda item: not indicator.error),
         pystray.MenuItem("Einstellungen bearbeiten", edit_settings),
