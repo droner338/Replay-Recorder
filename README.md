@@ -4,7 +4,7 @@ Nimmt im Hintergrund ständig Bildschirm, Systemsound und Mikrofon auf und speic
 
 ## Funktionen
 
-- **Druck-Taste** speichert die letzten 3 Minuten (Taste und Länge einstellbar)
+- **Druck-Taste** speichert die letzten 3 Minuten (Taste einstellbar, Länge 1–15 Minuten im Tray-Menü)
 - Aufnahme über den Video-Encoder der Grafikkarte (**NVIDIA NVENC, AMD AMF, Intel Quick Sync**), kostet im Spiel kaum Leistung. Die passende Grafikkarte wird automatisch erkannt.
 - **Systemsound + Mikrofon** in einer Tonspur, Lautstärke getrennt einstellbar
 - **Noise Gate** fürs Mikro, damit Atmen und Hintergrundgeräusche nicht dauerhaft zu hören sind, mit Einmess-Assistent
@@ -73,7 +73,7 @@ Speicherort: `%APPDATA%\Replay-Recorder\settings.json` (dort liegt auch `recorde
 
 | Einstellung | Standard | Bedeutung |
 |---|---|---|
-| `replay_seconds` | `180` | Länge der gespeicherten Clips in Sekunden |
+| `replay_seconds` | `180` | Länge der gespeicherten Clips in Sekunden (60–900), auch im Tray-Menü unter *Aufnahmelänge* |
 | `hotkey` / `hotkey_mods` | `PRINT` / `[]` | Taste zum Speichern, z.B. `F8` mit `["ALT"]` |
 | `fps` | `60` | Bilder pro Sekunde |
 | `monitor` | `0` | 0 = Hauptmonitor |

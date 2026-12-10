@@ -77,7 +77,7 @@ SETTINGS_BROKEN = False
 
 # settings.json-Schlüssel -> (Variable, Typ, Erklärung)
 CONFIG = {
-    "replay_seconds": ("REPLAY_SECONDS", int, "Wie viele Sekunden gespeichert werden (180 = 3 Minuten)"),
+    "replay_seconds": ("REPLAY_SECONDS", int, "Wie viele Sekunden gespeichert werden, 60 bis 900 (180 = 3 Minuten), auch im Tray-Menü"),
     "hotkey": ("HOTKEY", str, "Taste zum Speichern: PRINT (Druck), F1-F24, PAUSE, SCROLL, INSERT, HOME, END oder ein Buchstabe"),
     "hotkey_mods": ("HOTKEY_MODS", list, 'Zusatztasten zum Speichern, z.B. [] oder ["ALT"] oder ["CTRL", "SHIFT"]'),
     "quit_hotkey": ("QUIT_HOTKEY", str, "Beenden mit Strg+Alt+diese Taste"),
@@ -95,6 +95,8 @@ CONFIG = {
     "output_dir": ("OUTPUT_DIR", str, "Ordner für die gespeicherten Clips"),
     "autostart_delay": ("AUTOSTART_DELAY", int, "Wartezeit in Sekunden beim Start mit Windows"),
 }
+REPLAY_STEPS = [60, 120, 180, 300, 600, 900]  # Aufnahmelänge im Tray-Menü (1-15 min)
+REPLAY_MIN, REPLAY_MAX = 60, 900
 VOLUME_STEPS = [0.0, 0.5, 0.75, 1.0, 1.25, 1.5, 2.0, 3.0]
 GATE_STEPS = [(None, "Aus"), (-55, "Sehr leicht (-55 dB)"), (-50, "Leicht (-50 dB)"),
               (-45, "Mittel (-45 dB)"), (-40, "Stark (-40 dB)"), (-35, "Sehr stark (-35 dB)")]
@@ -184,6 +186,7 @@ def load_settings():
     globals()["CODEC"] = codec if codec in dict(CODEC_STEPS) else "h264"
     if ENCODER not in ("auto", *ENCODERS):
         globals()["ENCODER"] = "auto"
+    globals()["REPLAY_SECONDS"] = min(REPLAY_MAX, max(REPLAY_MIN, REPLAY_SECONDS))
     KEEP_SEGMENTS = REPLAY_SECONDS // SEGMENT_SECONDS + 4
     AUDIO_ON = RECORD_AUDIO or RECORD_MIC
     if not SETTINGS_BROKEN and not all(k in data for k in CONFIG):
@@ -404,6 +407,12 @@ def latest_clip():
 
 class RecorderError(Exception):
     """Fehler, der dem Nutzer als Meldungsfenster angezeigt wird."""
+
+
+def length_label(seconds: int) -> str:
+    """Anzeige der Aufnahmelänge: 180 -> 3 min, 90 -> 1:30 min."""
+    m, s = divmod(int(seconds), 60)
+    return f"{m} min" if not s else f"{m}:{s:02d} min"
 
 
 def key_label(name: str) -> str:
@@ -829,6 +838,17 @@ class Recorder:
             self._run_info[run] = m.groups()
         return self._run_info[run]
 
+    def estimate_bytes(self, seconds):
+        """Ungefähre Clipgröße aus den zuletzt geschriebenen Abschnitten (None = noch unbekannt)."""
+        segs = self.segments()[-7:-1]  # der letzte wird gerade noch geschrieben
+        if len(segs) < 2:
+            return None
+        try:
+            per_second = sum(os.path.getsize(s) for s in segs) / (len(segs) * SEGMENT_SECONDS)
+        except OSError:
+            return None
+        return per_second * seconds
+
     def cleanup_loop(self):
         while True:
             time.sleep(5)
@@ -1047,7 +1067,6 @@ def main():
         return
 
     combo = "+".join(HOTKEY_MODS + [key_label(HOTKEY)])
-    minutes = f"{REPLAY_SECONDS // 60}:{REPLAY_SECONDS % 60:02d}"
     icon = pystray.Icon("ReplayRecorder", ICON_REC, f"Replay-Recorder: nimmt auf ({combo} = speichern)")
     rec.notify = lambda title, text: icon.notify(text, title)
 
@@ -1117,6 +1136,39 @@ def main():
 
         return pystray.Menu(*[pystray.MenuItem(text, choose(v, text), checked=is_current(v),
                                                radio=True) for v, text in steps])
+
+    def set_length(seconds):
+        """Aufnahmelänge ändern. Wirkt sofort, ohne Neustart: Der Puffer behält einfach
+        mehr (oder weniger) Abschnitte. Länger wird es erst, wenn so lange aufgenommen wurde."""
+        def action(ic, item):
+            global REPLAY_SECONDS, KEEP_SEGMENTS
+            if seconds == REPLAY_SECONDS:
+                return
+            longer = seconds > REPLAY_SECONDS
+            REPLAY_SECONDS = seconds
+            KEEP_SEGMENTS = seconds // SEGMENT_SECONDS + 4
+            save_settings("REPLAY_SECONDS")
+            print(f"Aufnahmelänge: {length_label(seconds)}")
+            icon.title = f"Replay-Recorder: nimmt auf ({combo} = speichern)"
+            text = f"{combo} speichert jetzt die letzten {length_label(seconds)}."
+            size = rec.estimate_bytes(seconds)
+            if size:
+                free = shutil.disk_usage(tempfile.gettempdir()).free
+                amount = (f"{size / 1e9:.1f} GB" if size >= 1e9 else f"{size / 1e6:.0f} MB")
+                text += (f" Ein Clip wird gerade ca. {amount.replace('.', ',')} groß "
+                         "(bei schnellen Spielszenen mehr).")
+                if free < size * 3:  # Puffer + Kopie beim Speichern + fertiger Clip
+                    text += f" Achtung: Auf dem Laufwerk sind nur noch {free / 1e9:.0f} GB frei."
+            elif longer:
+                text += " Der Puffer füllt sich ab jetzt bis zur neuen Länge."
+            icon.notify(text, "Aufnahmelänge")
+        return action
+
+    def length_menu():
+        steps = sorted(set(REPLAY_STEPS) | {REPLAY_SECONDS})  # eigener Wert aus settings.json
+        return pystray.Menu(*[pystray.MenuItem(
+            length_label(s), set_length(s), radio=True,
+            checked=lambda item, s=s: REPLAY_SECONDS == s) for s in steps])
 
     def toggle_autostart(ic, item):
         enable = not autostart_enabled()
@@ -1235,7 +1287,7 @@ def main():
                     "damit die Änderungen wirken.", "Einstellungen")
 
     icon.menu = pystray.Menu(
-        pystray.MenuItem(f"Letzte {minutes} min speichern ({combo})",
+        pystray.MenuItem(lambda item: f"Letzte {length_label(REPLAY_SECONDS)} speichern ({combo})",
                          lambda *_: threading.Thread(target=rec.save, daemon=True).start(),
                          default=True),  # auch per Doppelklick aufs Symbol
         pystray.MenuItem("Letzten Clip bearbeiten ...", edit_latest, visible=EDITOR),
@@ -1250,6 +1302,8 @@ def main():
         pystray.MenuItem("Systemsound-Lautstärke", volume_menu("System", "SYSTEM_VOLUME"),
                          visible=RECORD_AUDIO),
         pystray.Menu.SEPARATOR,
+        pystray.MenuItem(lambda item: f"Aufnahmelänge ({length_label(REPLAY_SECONDS)})",
+                         length_menu()),
         pystray.MenuItem("Videoqualität", choice_menu("QUALITY_CQ", QUALITY_STEPS,
                                                        "Videoqualität")),
         pystray.MenuItem("Videoformat", choice_menu("CODEC", CODEC_STEPS, "Videoformat")),
@@ -1277,7 +1331,8 @@ def main():
             ic.notify("settings.json enthält einen Fehler, es werden Standardwerte "
                       "benutzt. Bitte über 'Einstellungen bearbeiten' prüfen.", "Einstellungen")
         else:
-            ic.notify(f"{combo} speichert die letzten {minutes} min.", "Replay-Recorder läuft")
+            ic.notify(f"{combo} speichert die letzten {length_label(REPLAY_SECONDS)}.",
+                      "Replay-Recorder läuft")
 
     try:
         icon.run(setup=on_ready)
