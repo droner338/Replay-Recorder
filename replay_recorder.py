@@ -33,7 +33,7 @@ import soundcard as sc
 from PIL import Image, ImageDraw
 
 APP_NAME = "Replay-Recorder"
-APP_VERSION = "1.2.0"
+APP_VERSION = "1.2.1"
 
 # ============ STANDARD-EINSTELLUNGEN (werden von settings.json überschrieben) ============
 REPLAY_SECONDS = 180          # wie viele Sekunden gespeichert werden
@@ -985,13 +985,55 @@ class Recorder:
             shutil.rmtree(BUFFER_DIR, ignore_errors=True)
 
 
-def make_icon(color) -> Image.Image:
-    """Rundes Aufnahme-Symbol (roter Punkt im dunklen Ring)."""
-    img = Image.new("RGBA", (64, 64), (0, 0, 0, 0))
+def make_icon(color, size=256) -> Image.Image:
+    """Rundes Aufnahme-Symbol (roter Punkt im dunklen Ring). Wird 4-fach größer gezeichnet
+    und dann verkleinert, damit die Kanten auch auf hochauflösenden Bildschirmen glatt sind."""
+    big = size * 4
+    k = big / 64  # Maße unten in einem 64er-Raster
+    img = Image.new("RGBA", (big, big), (0, 0, 0, 0))
     d = ImageDraw.Draw(img)
-    d.ellipse((2, 2, 62, 62), fill=(30, 30, 30, 255), outline=(230, 230, 230, 255), width=4)
-    d.ellipse((16, 16, 48, 48), fill=color)
-    return img
+    d.ellipse((2 * k, 2 * k, 62 * k, 62 * k), fill=(30, 30, 30, 255),
+              outline=(230, 230, 230, 255), width=round(4 * k))
+    d.ellipse((16 * k, 16 * k, 48 * k, 48 * k), fill=color)
+    return img.resize((size, size), Image.LANCZOS)
+
+
+ICON_SIZES = [(s, s) for s in (16, 20, 24, 32, 40, 48, 64, 128, 256)]
+
+
+def enable_dpi_awareness():
+    """Dem System sagen, dass wir hohe DPI selbst beherrschen. Sonst zeichnet Windows
+    Tray-Symbol und Menüs klein und vergrößert sie danach unscharf (z.B. bei 125 %)."""
+    try:
+        ctypes.windll.user32.SetProcessDpiAwarenessContext(ctypes.c_void_p(-4))  # Per-Monitor V2
+    except (AttributeError, OSError):
+        try:
+            ctypes.windll.shcore.SetProcessDpiAwareness(2)
+        except (AttributeError, OSError):
+            pass
+
+
+class TrayIcon(pystray.Icon):
+    """pystray lädt das Symbol in der großen Standardgröße, Windows verkleinert es dann
+    noch einmal für den Infobereich. Hier wird es direkt in der Tray-Größe geladen."""
+
+    def _assert_icon_handle(self):
+        if self._icon_handle:
+            return
+        from pystray._util import win32
+        u32 = ctypes.windll.user32
+        try:
+            size = u32.GetSystemMetricsForDpi(49, u32.GetDpiForSystem())  # SM_CXSMICON
+        except AttributeError:
+            size = u32.GetSystemMetrics(49)
+        fd, path = tempfile.mkstemp(suffix=".ico")
+        os.close(fd)
+        try:
+            self.icon.save(path, format="ICO", sizes=ICON_SIZES)
+            self._icon_handle = win32.LoadImage(None, path, win32.IMAGE_ICON, size, size,
+                                                win32.LR_LOADFROMFILE)
+        finally:
+            os.remove(path)
 
 
 ICON_REC = make_icon((220, 30, 30, 255))     # rot: nimmt auf
@@ -1048,6 +1090,7 @@ class HotkeyThread(threading.Thread):
 
 
 def main():
+    enable_dpi_awareness()
     setup_logging()
     load_settings()
     try:
@@ -1067,7 +1110,7 @@ def main():
         return
 
     combo = "+".join(HOTKEY_MODS + [key_label(HOTKEY)])
-    icon = pystray.Icon("ReplayRecorder", ICON_REC, f"Replay-Recorder: nimmt auf ({combo} = speichern)")
+    icon = TrayIcon("ReplayRecorder", ICON_REC, f"Replay-Recorder: nimmt auf ({combo} = speichern)")
     rec.notify = lambda title, text: icon.notify(text, title)
 
     def set_state(saving):
