@@ -33,7 +33,7 @@ import soundcard as sc
 from PIL import Image, ImageDraw
 
 APP_NAME = "Replay-Recorder"
-APP_VERSION = "1.2.3"
+APP_VERSION = "1.2.4"
 
 # ============ STANDARD-EINSTELLUNGEN (werden von settings.json überschrieben) ============
 REPLAY_SECONDS = 180          # wie viele Sekunden gespeichert werden
@@ -580,6 +580,11 @@ class AudioSource:
         except Exception as e:
             print(f"Audio-Fehler ({self.label}): {e}")
 
+    def reset(self):
+        while not self.q.empty():
+            self.q.get_nowait()
+        self.pending = np.zeros((0, 2), dtype=np.float32)
+
     def take(self, need):
         """Genau `need` Samples liefern, fehlende mit Stille auffüllen."""
         while not self.q.empty():
@@ -599,9 +604,13 @@ class AudioFeeder:
     Echtzeit-Takt nach ffmpeg. Fehlende Daten (z.B. Loopback bei Stille)
     werden mit Nullen aufgefüllt, damit Bild und Ton synchron bleiben."""
 
-    def __init__(self, pipe):
+    def __init__(self, pipe, video_started=None):
         self.pipe = pipe
         self.running = True
+        # Wird gesetzt, sobald ffmpeg das erste Bild hat. Erst dann beginnt die Tonzeit,
+        # sonst liegt der Ton um die Startzeit von ffmpeg (unter Spiel-Last bis zu
+        # mehreren Sekunden) hinter dem Bild.
+        self.video_started = video_started
         self.sources = []
         if RECORD_AUDIO:
             speaker = sc.default_speaker()
@@ -615,6 +624,10 @@ class AudioFeeder:
             print(f"Mikrofon:    {mic.name}")
 
     def writer(self):
+        if self.video_started is not None:
+            self.video_started.wait(15)
+            for src in self.sources:  # alles von vor dem ersten Bild verwerfen
+                src.reset()
         start = time.perf_counter()
         written = 0
         while self.running:
@@ -673,6 +686,7 @@ class Recorder:
         self.runs = []         # [{"id", "t0", "end"}], t0/end = Wallclock
         self.run_id = -1
         self.capture_lost = False  # Windows hat die Bildschirmaufnahme abgebrochen
+        self.video_started = threading.Event()
         self._run_info = {}    # Durchgang -> (Codec, Auflösung), für das Zusammenfügen
 
     def probe_encoder(self, backend, fmt):
@@ -780,7 +794,11 @@ class Recorder:
             line = (raw.decode("utf-8", "replace") if isinstance(raw, bytes) else raw).rstrip()
             if not line:
                 continue
-            print(line)
+            if "[info]" in line or "Guessed Channel Layout" in line:  # Startinfos, nicht ins Log
+                if line.startswith("[info] Input #0") and proc is self.proc:
+                    self.video_started.set()  # erstes Bild ist da -> Tonzeit startet
+                continue
+            print(line.replace("[error] ", "").replace("[warning] ", "").replace("[fatal] ", ""))
             if proc is self.proc and ("AcquireNextFrame failed" in line or
                                       ("in#0" in line and "Error during demuxing" in line)):
                 self.capture_lost = True
@@ -807,8 +825,11 @@ class Recorder:
         vf, venc = video_args(self.backend, self.video_fmt, QUALITY_CQ)
         self.run_id += 1
         self.capture_lost = False
+        self.video_started = threading.Event()
 
-        cmd = [self.ffmpeg, "-hide_banner", "-loglevel", "error",
+        # "level+info": Zeilen mit [info]/[error] markiert, damit _read_stderr erkennt,
+        # wann das erste Bild da ist ("Input #0"), ohne das Log vollzuschreiben.
+        cmd = [self.ffmpeg, "-hide_banner", "-loglevel", "level+info", "-nostats",
                "-f", "lavfi", "-i", f"ddagrab=output_idx={MONITOR}:framerate={FPS}:draw_mouse=1"]
         if AUDIO_ON:
             cmd += ["-f", "s16le", "-ar", str(AUDIO_RATE), "-ac", "2", "-i", "pipe:0"]
@@ -833,7 +854,7 @@ class Recorder:
         threading.Thread(target=self._read_stderr, args=(self.proc,), daemon=True).start()
         self.feeder = None
         if AUDIO_ON:
-            self.feeder = AudioFeeder(self.proc.stdin)
+            self.feeder = AudioFeeder(self.proc.stdin, self.video_started)
             self.feeder.start()
 
         # Warten bis das erste Segment existiert -> Zeitbasis
@@ -992,19 +1013,28 @@ class Recorder:
                 except OSError:
                     shutil.copyfile(s, dst)
                 copies.append(dst)
+            # Abschnitte eines Durchgangs als ein Strom (concat-Protokoll): Die
+            # Original-Zeitstempel bleiben erhalten. Der concat-Demuxer allein setzte jeden
+            # Abschnitt neu an und riss dabei an jeder Naht ~40 ms Lücke in den Ton.
             listfile = os.path.join(work, "list.txt")
             with open(listfile, "w", encoding="utf-8") as f:
-                for c in copies:
-                    f.write(f"file '{c.replace(os.sep, '/')}'\n")
+                for rid in ids[::-1]:
+                    part = [c for c, (_, _, run) in zip(copies, chosen) if run["id"] == rid]
+                    f.write("file 'concat:" + "|".join(p.replace(os.sep, "/") for p in part) + "'\n")
+            # Genau auf einem Keyframe beginnen, damit Bild und Ton zusammen starten
+            # (sonst beginnt das Bild am Keyframe davor und der Ton woanders).
+            cut, extra = self.keyframe_cut(copies[0], offset)
 
             name = datetime.fromtimestamp(press_wall).strftime("Replay_%Y-%m-%d_%H-%M-%S.mp4")
             out = os.path.join(OUTPUT_DIR, name)
             r = run_low_priority(
                 [self.ffmpeg, "-hide_banner", "-loglevel", "error", "-y",
-                 "-ss", f"{offset:.2f}",  # Input-Seek: springt auf Keyframe davor
-                 "-f", "concat", "-safe", "0", "-i", listfile,
-                 "-t", f"{duration:.2f}",
-                 "-c", "copy", "-bsf:a", "aac_adtstoasc",
+                 "-f", "concat", "-safe", "0", "-protocol_whitelist", "file,concat",
+                 "-i", listfile,
+                 # Kein -ss bei 0: Der erste Keyframe kann eine leicht negative
+                 # Dekodier-Zeit haben und würde sonst verworfen.
+                 *(["-ss", f"{cut:.3f}"] if cut > 0 else []), "-t", f"{duration + extra:.3f}",
+                 "-c", "copy", "-bsf:a", "aac_adtstoasc", "-avoid_negative_ts", "make_zero",
                  *(["-tag:v", "hvc1"] if self.video_fmt == "hevc" else []),  # HEVC-Kompatibilität
                  "-movflags", "+faststart", out])
             shutil.rmtree(work, ignore_errors=True)
@@ -1025,6 +1055,41 @@ class Recorder:
         finally:
             self.saving.release()
             self.on_state(False)
+
+    def keyframe_cut(self, first_seg, offset):
+        """Schnittpunkt im zusammengefügten Strom: der letzte Keyframe bis `offset` s nach
+        Beginn des ersten Abschnitts. Gibt (Schnitt in s, zusätzliche Länge davor) zurück.
+        Nutzt nur ffmpeg (dekodiert die 5 Keyframes des Abschnitts, ~0,2 s)."""
+        try:
+            r = subprocess.run(
+                [self.ffmpeg, "-hide_banner", "-nostats", "-copyts", "-skip_frame", "nokey",
+                 "-i", first_seg, "-map", "0:v", "-vf", "showinfo", "-f", "null", "-"],
+                capture_output=True, text=True, encoding="utf-8", errors="replace",
+                timeout=20, creationflags=NO_WINDOW | BELOW_NORMAL)
+            base = float(re.search(r"start: (-?[0-9.]+)", r.stderr).group(1))
+            keys = [float(k) for k in re.findall(r"pts_time:(-?[0-9.]+)", r.stderr)]
+            v0 = min(keys)  # jeder Abschnitt beginnt mit einem Keyframe
+            target = v0 + offset
+            key = max([k for k in keys if k <= target + 0.001], default=v0)
+            # ffmpeg schneidet beim Kopieren nach der Dekodier-Zeit (dts). Mit B-Frames liegt
+            # sie vor der Anzeige-Zeit des Keyframes -> dts des Keyframes nachschlagen.
+            r = subprocess.run(
+                [self.ffmpeg, "-hide_banner", "-loglevel", "error", "-copyts", "-i", first_seg,
+                 "-map", "0:v", "-c", "copy", "-f", "framemd5", "-"],
+                capture_output=True, text=True, encoding="utf-8", errors="replace",
+                timeout=20, creationflags=NO_WINDOW | BELOW_NORMAL)
+            num, den = map(int, re.search(r"#tb 0: (\d+)/(\d+)", r.stdout).groups())
+            key_dts = key
+            for line in r.stdout.splitlines():
+                parts = line.split(",")
+                if len(parts) > 2 and parts[0].strip() == "0":
+                    if abs(int(parts[2]) * num / den - key) < 0.002:
+                        key_dts = min(key, int(parts[1]) * num / den)
+                        break
+            cut = max(0.0, key_dts - base - 0.0005)  # knapp davor, damit der Keyframe drin ist
+            return cut, max(0.0, target - key)
+        except (OSError, ValueError, AttributeError, subprocess.SubprocessError):
+            return offset, 0.0
 
     def stop(self, keep_buffer=False):
         if self.runs and self.runs[-1]["id"] == self.run_id and self.runs[-1]["end"] is None:
