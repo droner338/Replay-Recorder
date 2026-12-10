@@ -42,6 +42,7 @@ HOTKEY_MODS = []              # z.B. ["ALT"] oder ["CTRL", "SHIFT"]
 QUIT_HOTKEY = "F10"           # beendet das Programm (mit CTRL+ALT)
 FPS = 60
 MONITOR = 0                   # 0 = Hauptmonitor
+SHOW_INDICATOR = True         # kleines Aufnahme-Symbol unten rechts (nicht im Video)
 QUALITY_CQ = 21               # NVENC-Qualität: kleiner = besser/größer (18-28)
 CODEC = "h264"                # oder "hevc" (kleinere Dateien)
 ENCODER = "auto"              # auto, nvidia, amd, intel oder cpu
@@ -92,6 +93,7 @@ CONFIG = {
     "mic_name": ("MIC_NAME", str, 'Leer = Standard-Mikrofon, sonst ein Teil des Gerätenamens, z.B. "Headset"'),
     "mic_volume": ("MIC_VOLUME", float, "Lautstärke Mikrofon (1.0 = 100 %), auch im Tray-Menü"),
     "mic_gate_db": ("MIC_GATE_DB", "gate", "Noise Gate in dB (z.B. -45), null = aus, auch im Tray-Menü"),
+    "show_indicator": ("SHOW_INDICATOR", bool, "Kleines Aufnahme-Symbol unten rechts im Bild anzeigen, ist im Video nicht zu sehen (true/false), auch im Tray-Menü"),
     "output_dir": ("OUTPUT_DIR", str, "Ordner für die gespeicherten Clips"),
     "autostart_delay": ("AUTOSTART_DELAY", int, "Wartezeit in Sekunden beim Start mit Windows"),
 }
@@ -1013,6 +1015,222 @@ def enable_dpi_awareness():
             pass
 
 
+WNDPROC = ctypes.WINFUNCTYPE(ctypes.c_ssize_t, wt.HWND, wt.UINT, wt.WPARAM, wt.LPARAM)
+MONITORENUMPROC = ctypes.WINFUNCTYPE(wt.BOOL, wt.HANDLE, wt.HDC, ctypes.POINTER(wt.RECT),
+                                     wt.LPARAM)
+
+
+class _WNDCLASSEXW(ctypes.Structure):
+    _fields_ = [("cbSize", wt.UINT), ("style", wt.UINT), ("lpfnWndProc", WNDPROC),
+                ("cbClsExtra", ctypes.c_int), ("cbWndExtra", ctypes.c_int),
+                ("hInstance", wt.HINSTANCE), ("hIcon", wt.HICON), ("hCursor", wt.HANDLE),
+                ("hbrBackground", wt.HBRUSH), ("lpszMenuName", wt.LPCWSTR),
+                ("lpszClassName", wt.LPCWSTR), ("hIconSm", wt.HICON)]
+
+
+class _MONITORINFO(ctypes.Structure):
+    _fields_ = [("cbSize", wt.DWORD), ("rcMonitor", wt.RECT), ("rcWork", wt.RECT),
+                ("dwFlags", wt.DWORD)]
+
+
+class _BITMAPINFOHEADER(ctypes.Structure):
+    _fields_ = [("biSize", wt.DWORD), ("biWidth", ctypes.c_long), ("biHeight", ctypes.c_long),
+                ("biPlanes", wt.WORD), ("biBitCount", wt.WORD), ("biCompression", wt.DWORD),
+                ("biSizeImage", wt.DWORD), ("biXPelsPerMeter", ctypes.c_long),
+                ("biYPelsPerMeter", ctypes.c_long), ("biClrUsed", wt.DWORD),
+                ("biClrImportant", wt.DWORD)]
+
+
+class _BLENDFUNCTION(ctypes.Structure):
+    _fields_ = [("BlendOp", ctypes.c_ubyte), ("BlendFlags", ctypes.c_ubyte),
+                ("SourceConstantAlpha", ctypes.c_ubyte), ("AlphaFormat", ctypes.c_ubyte)]
+
+
+class Indicator(threading.Thread):
+    """Kleines Aufnahme-Symbol unten rechts auf dem aufgenommenen Monitor.
+
+    Das Fenster ist für Bildschirmaufnahmen gesperrt (WDA_EXCLUDEFROMCAPTURE, ab Windows 10
+    2004): Man sieht es am Bildschirm, im Video ist an der Stelle das Bild darunter. Klicks
+    gehen durch das Fenster hindurch, und es nimmt dem Spiel nie den Fokus weg."""
+
+    SIZE, MARGIN = 14, 6          # in Pixeln bei 100 % Skalierung
+    WM_APP_STATE, WM_APP_QUIT = 0x8001, 0x8002
+
+    def __init__(self):
+        super().__init__(daemon=True, name="Indicator")
+        self.hwnd = None
+        self.saving = False
+        self.visible = SHOW_INDICATOR
+        self.error = None
+        self.ready = threading.Event()
+        self._cache = {}
+
+    # --- von anderen Threads aus aufrufen ---
+    def set_saving(self, saving):
+        self.saving = saving
+        self._post(self.WM_APP_STATE)
+
+    def set_visible(self, visible):
+        self.visible = visible
+        self._post(self.WM_APP_STATE)
+
+    def stop(self):
+        self._post(self.WM_APP_QUIT)
+
+    def _post(self, msg):
+        if self.hwnd:
+            ctypes.windll.user32.PostMessageW(self.hwnd, msg, 0, 0)
+
+    # --- Fenster-Thread ---
+    def run(self):
+        u32, gdi = ctypes.WinDLL("user32"), ctypes.WinDLL("gdi32")  # eigene Prototypen
+        u32.DefWindowProcW.argtypes = [wt.HWND, wt.UINT, wt.WPARAM, wt.LPARAM]
+        u32.DefWindowProcW.restype = ctypes.c_ssize_t
+        u32.CreateWindowExW.restype = wt.HWND
+        u32.CreateWindowExW.argtypes = [wt.DWORD, wt.LPCWSTR, wt.LPCWSTR, wt.DWORD,
+                                        ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int,
+                                        wt.HWND, wt.HMENU, wt.HINSTANCE, wt.LPVOID]
+        u32.UpdateLayeredWindow.argtypes = [wt.HWND, wt.HDC, ctypes.POINTER(wt.POINT),
+                                            ctypes.POINTER(wt.SIZE), wt.HDC,
+                                            ctypes.POINTER(wt.POINT), wt.COLORREF,
+                                            ctypes.POINTER(_BLENDFUNCTION), wt.DWORD]
+        u32.SetWindowPos.argtypes = [wt.HWND, wt.HWND, ctypes.c_int, ctypes.c_int,
+                                     ctypes.c_int, ctypes.c_int, wt.UINT]
+        u32.SetWindowDisplayAffinity.argtypes = [wt.HWND, wt.DWORD]
+        u32.ShowWindow.argtypes = [wt.HWND, ctypes.c_int]
+        u32.SetTimer.argtypes = [wt.HWND, ctypes.c_size_t, wt.UINT, ctypes.c_void_p]
+        u32.DestroyWindow.argtypes = [wt.HWND]
+        u32.GetForegroundWindow.restype = wt.HWND
+        u32.MonitorFromWindow.restype = wt.HANDLE
+        u32.MonitorFromWindow.argtypes = [wt.HWND, wt.DWORD]
+        u32.GetMonitorInfoW.argtypes = [wt.HANDLE, ctypes.POINTER(_MONITORINFO)]
+        u32.GetWindowRect.argtypes = [wt.HWND, ctypes.POINTER(wt.RECT)]
+        u32.GetClassNameW.argtypes = [wt.HWND, wt.LPWSTR, ctypes.c_int]
+        u32.EnumDisplayMonitors.argtypes = [wt.HDC, ctypes.c_void_p, MONITORENUMPROC, wt.LPARAM]
+        gdi.CreateDIBSection.restype = wt.HBITMAP
+        gdi.CreateDIBSection.argtypes = [wt.HDC, ctypes.c_void_p, wt.UINT,
+                                         ctypes.POINTER(ctypes.c_void_p), wt.HANDLE, wt.DWORD]
+        gdi.CreateCompatibleDC.restype = wt.HDC
+        gdi.CreateCompatibleDC.argtypes = [wt.HDC]
+        gdi.SelectObject.restype = wt.HANDLE
+        gdi.SelectObject.argtypes = [wt.HDC, wt.HANDLE]
+        gdi.DeleteDC.argtypes = [wt.HDC]
+        try:
+            self._proc = WNDPROC(lambda h, m, w, l: u32.DefWindowProcW(h, m, w, l))
+            hinst = ctypes.windll.kernel32.GetModuleHandleW(None)
+            wc = _WNDCLASSEXW(cbSize=ctypes.sizeof(_WNDCLASSEXW), lpfnWndProc=self._proc,
+                              hInstance=hinst, lpszClassName="ReplayRecorderIndicator")
+            u32.RegisterClassExW(ctypes.byref(wc))
+            # LAYERED | TRANSPARENT (Klicks gehen durch) | TOPMOST | TOOLWINDOW | NOACTIVATE
+            ex = 0x80000 | 0x20 | 0x8 | 0x80 | 0x8000000
+            self.hwnd = u32.CreateWindowExW(ex, "ReplayRecorderIndicator", "Replay-Recorder",
+                                            0x80000000, 0, 0, 1, 1, None, None, hinst, None)
+            if not self.hwnd:
+                raise OSError("Fenster konnte nicht erstellt werden")
+            if not u32.SetWindowDisplayAffinity(self.hwnd, 0x11):  # WDA_EXCLUDEFROMCAPTURE
+                # Älteres Windows: Das Symbol wäre im Video zu sehen, also lieber gar nicht zeigen
+                u32.DestroyWindow(self.hwnd)
+                self.hwnd = None
+                raise OSError("Windows-Version zu alt, das Symbol wäre im Video zu sehen")
+        except OSError as e:
+            self.error = str(e)
+            print(f"Aufnahme-Symbol nicht verfügbar: {e}")
+            self.ready.set()
+            return
+        self._u32, self._gdi = u32, gdi
+        u32.SetTimer(self.hwnd, 1, 1000, None)  # Position und "ganz oben" regelmäßig prüfen
+        self._update()
+        self.ready.set()
+        msg = wt.MSG()
+        while u32.GetMessageW(ctypes.byref(msg), None, 0, 0) > 0:
+            if msg.message == self.WM_APP_QUIT:
+                break
+            if msg.message in (self.WM_APP_STATE, 0x113):  # eigene Nachricht oder WM_TIMER
+                try:
+                    self._update()
+                except Exception as e:  # Anzeige darf die Aufnahme nie stören
+                    print(f"Aufnahme-Symbol: {e!r}")
+                continue
+            u32.TranslateMessage(ctypes.byref(msg))
+            u32.DispatchMessageW(ctypes.byref(msg))
+        u32.DestroyWindow(self.hwnd)
+        self.hwnd = None
+
+    def _monitor(self):
+        """Monitor, den ffmpeg aufnimmt: 0 = Hauptmonitor, danach die übrigen."""
+        u32 = self._u32
+        handles = []
+        cb = MONITORENUMPROC(lambda h, dc, r, l: handles.append(h) or True)
+        u32.EnumDisplayMonitors(None, None, cb, 0)
+        infos = []
+        for h in handles:
+            mi = _MONITORINFO(cbSize=ctypes.sizeof(_MONITORINFO))
+            u32.GetMonitorInfoW(h, ctypes.byref(mi))
+            infos.append((h, mi))
+        infos.sort(key=lambda x: not (x[1].dwFlags & 1))  # Hauptmonitor zuerst
+        return infos[MONITOR] if 0 <= MONITOR < len(infos) else infos[0]
+
+    def position(self):
+        """(x, y, Größe) für das Symbol."""
+        u32 = self._u32
+        hmon, mi = self._monitor()
+        area = mi.rcWork
+        fg = u32.GetForegroundWindow()
+        if fg and u32.MonitorFromWindow(fg, 0) == hmon:
+            r = wt.RECT()
+            cls = ctypes.create_unicode_buffer(32)
+            u32.GetClassNameW(fg, cls, 32)
+            u32.GetWindowRect(fg, ctypes.byref(r))
+            m = mi.rcMonitor
+            if (cls.value not in ("Progman", "WorkerW") and r.left <= m.left and r.top <= m.top
+                    and r.right >= m.right and r.bottom >= m.bottom):
+                area = m  # Spiel im Vollbild: ganz in die Ecke, die Taskleiste ist verdeckt
+        dpi = ctypes.c_uint(96)
+        try:
+            ctypes.windll.shcore.GetDpiForMonitor(wt.HANDLE(hmon), 0, ctypes.byref(dpi),
+                                                  ctypes.byref(ctypes.c_uint()))
+        except (AttributeError, OSError):
+            pass
+        scale = dpi.value / 96
+        size, margin = round(self.SIZE * scale), round(self.MARGIN * scale)
+        return area.right - margin - size, area.bottom - margin - size, size
+
+    def _update(self):
+        u32, gdi = self._u32, self._gdi
+        if not (self.visible and SHOW_INDICATOR):
+            u32.ShowWindow(self.hwnd, 0)
+            return
+        x, y, size = self.position()
+        bitmap = self._bitmap(size)
+        hdc = gdi.CreateCompatibleDC(None)
+        old = gdi.SelectObject(hdc, bitmap)
+        blend = _BLENDFUNCTION(0, 0, 230, 1)  # AC_SRC_ALPHA, leicht durchsichtig
+        u32.UpdateLayeredWindow(self.hwnd, None, ctypes.byref(wt.POINT(x, y)),
+                                ctypes.byref(wt.SIZE(size, size)), hdc,
+                                ctypes.byref(wt.POINT(0, 0)), 0, ctypes.byref(blend), 2)
+        gdi.SelectObject(hdc, old)
+        gdi.DeleteDC(hdc)
+        # ganz nach oben, ohne Fokus (SWP_NOSIZE|NOMOVE|NOACTIVATE|SHOWWINDOW)
+        u32.SetWindowPos(self.hwnd, wt.HWND(-1), 0, 0, 0, 0, 0x1 | 0x2 | 0x10 | 0x40)
+
+    def _bitmap(self, size):
+        key = (size, self.saving)
+        if key not in self._cache:
+            color = (255, 170, 0, 255) if self.saving else (220, 30, 30, 255)
+            px = np.asarray(make_icon(color, size), dtype=np.float32)
+            a = px[..., 3:4] / 255
+            bgra = np.concatenate([px[..., 2::-1] * a, px[..., 3:4]], axis=2)  # vormultipliziert
+            data = np.ascontiguousarray(bgra.round().astype(np.uint8))
+            bih = _BITMAPINFOHEADER(biSize=ctypes.sizeof(_BITMAPINFOHEADER), biWidth=size,
+                                    biHeight=-size, biPlanes=1, biBitCount=32)
+            bits = ctypes.c_void_p()
+            hbm = self._gdi.CreateDIBSection(None, ctypes.byref(bih), 0, ctypes.byref(bits),
+                                             None, 0)
+            ctypes.memmove(bits, data.ctypes.data, data.nbytes)
+            self._cache[key] = hbm
+        return self._cache[key]
+
+
 class TrayIcon(pystray.Icon):
     """pystray lädt das Symbol in der großen Standardgröße, Windows verkleinert es dann
     noch einmal für den Infobereich. Hier wird es direkt in der Tray-Größe geladen."""
@@ -1113,13 +1331,18 @@ def main():
     icon = TrayIcon("ReplayRecorder", ICON_REC, f"Replay-Recorder: nimmt auf ({combo} = speichern)")
     rec.notify = lambda title, text: icon.notify(text, title)
 
+    indicator = Indicator()
+    indicator.start()
+
     def set_state(saving):
         icon.icon = ICON_SAVE if saving else ICON_REC
+        indicator.set_saving(saving)
 
     rec.on_state = set_state
 
     def quit_app(*_):
         hotkeys.stop()
+        indicator.stop()
         icon.stop()
 
     hotkeys = HotkeyThread(rec, quit_app)
@@ -1212,6 +1435,13 @@ def main():
         return pystray.Menu(*[pystray.MenuItem(
             length_label(s), set_length(s), radio=True,
             checked=lambda item, s=s: REPLAY_SECONDS == s) for s in steps])
+
+    def toggle_indicator(ic, item):
+        global SHOW_INDICATOR
+        SHOW_INDICATOR = not SHOW_INDICATOR
+        indicator.set_visible(SHOW_INDICATOR)
+        save_settings("SHOW_INDICATOR")
+        print(f"Aufnahme-Symbol im Bild {'an' if SHOW_INDICATOR else 'aus'}")
 
     def toggle_autostart(ic, item):
         enable = not autostart_enabled()
@@ -1353,6 +1583,9 @@ def main():
         pystray.MenuItem(lambda item: f"Encoder: {ENCODERS[rec.backend][0]}"
                          if rec.backend else "Encoder: -", None, enabled=False),
         pystray.Menu.SEPARATOR,
+        pystray.MenuItem("Aufnahme-Symbol im Bild (nicht im Video)", toggle_indicator,
+                         checked=lambda item: SHOW_INDICATOR,
+                         enabled=lambda item: not indicator.error),
         pystray.MenuItem("Einstellungen bearbeiten", edit_settings),
         pystray.MenuItem("Mit Windows starten", toggle_autostart,
                          checked=lambda item: autostart_enabled()),
@@ -1382,6 +1615,7 @@ def main():
     finally:
         hotkeys.stop()
         hotkeys.join(3)  # Tasten freigeben, bevor eine neue Instanz sie belegt
+        indicator.stop()
         rec.stop()
         print("Beendet.")
     if restart_requested.is_set():
