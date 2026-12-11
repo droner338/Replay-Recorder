@@ -1603,6 +1603,15 @@ class KeyCapture:
         u32.CallNextHookEx.restype = ctypes.c_ssize_t
         u32.CallNextHookEx.argtypes = [wt.HANDLE, ctypes.c_int, wt.WPARAM, wt.LPARAM]
         u32.UnhookWindowsHookEx.argtypes = [wt.HANDLE]
+        u32.RegisterClassExW.argtypes = [ctypes.POINTER(_WNDCLASSEXW)]
+        u32.UnregisterClassW.argtypes = [wt.LPCWSTR, wt.HINSTANCE]
+        u32.GetCursorPos.argtypes = [ctypes.POINTER(wt.POINT)]
+        u32.GetMessageW.argtypes = [ctypes.POINTER(wt.MSG), wt.HWND, wt.UINT, wt.UINT]
+        u32.TranslateMessage.argtypes = [ctypes.POINTER(wt.MSG)]
+        u32.DispatchMessageW.argtypes = [ctypes.POINTER(wt.MSG)]
+        shcore = ctypes.WinDLL("shcore")
+        shcore.GetDpiForMonitor.argtypes = [wt.HANDLE, ctypes.c_int, ctypes.POINTER(wt.UINT),
+                                            ctypes.POINTER(wt.UINT)]
         gdi.CreateDIBSection.restype = wt.HBITMAP
         gdi.CreateDIBSection.argtypes = [wt.HDC, ctypes.c_void_p, wt.UINT,
                                          ctypes.POINTER(ctypes.c_void_p), wt.HANDLE, wt.DWORD]
@@ -1636,7 +1645,7 @@ class KeyCapture:
         u32.GetMonitorInfoW(mon, ctypes.byref(mi))
         dpi_x, dpi_y = wt.UINT(96), wt.UINT(96)
         try:
-            ctypes.windll.shcore.GetDpiForMonitor(mon, 0, ctypes.byref(dpi_x), ctypes.byref(dpi_y))
+            shcore.GetDpiForMonitor(mon, 0, ctypes.byref(dpi_x), ctypes.byref(dpi_y))
         except (AttributeError, OSError):
             pass
         scale = dpi_x.value / 96
@@ -1686,7 +1695,7 @@ class KeyCapture:
             if not hook:
                 return None
             draw()
-            u32.SetTimer(hwnd, 1, self.TIMEOUT * 1000, None)  # Abbruch nach 20 s
+            u32.SetTimer(hwnd, 1, int(self.TIMEOUT * 1000), None)  # Abbruch nach 20 s
             u32.SetTimer(hwnd, 2, 250, None)                  # Nachlauf prüfen
             msg = wt.MSG()
             while u32.GetMessageW(ctypes.byref(msg), None, 0, 0) > 0:
@@ -1710,10 +1719,14 @@ class KeyCapture:
             if self.result:
                 time.sleep(0.5)  # Ergebnis kurz zeigen
         finally:
-            if hook:
-                u32.UnhookWindowsHookEx(hook)
-            u32.DestroyWindow(hwnd)
-            u32.UnregisterClassW("ReplayRecorderKeyCapture", hinst)
+            # Aufräumen darf das Ergebnis nie verhindern
+            try:
+                if hook:
+                    u32.UnhookWindowsHookEx(hook)
+                u32.DestroyWindow(hwnd)
+                u32.UnregisterClassW("ReplayRecorderKeyCapture", hinst)
+            except Exception as e:
+                print(f"Tastenfenster aufräumen: {e!r}")
         return self.result or None
 
 
