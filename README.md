@@ -4,7 +4,7 @@ Nimmt im Hintergrund ständig Bildschirm, Systemsound und Mikrofon auf und speic
 
 ## Funktionen
 
-- **Druck-Taste** speichert die letzten 3 Minuten (Taste einstellbar, Länge 1–15 Minuten im Tray-Menü)
+- **Druck-Taste** speichert die letzten 3 Minuten (Taste und Länge 1–15 Minuten im Tray-Menü einstellbar)
 - **Kleines Aufnahme-Symbol** unten rechts im Bild zeigt, dass aufgenommen wird. Im Video ist es nicht zu sehen (ab Windows 10 Version 2004, im Tray-Menü abschaltbar). Über Spielen im Vollbild erscheint es nur kurz (3 Sekunden beim Wechsel ins Spiel und beim Speichern), weil Windows ein Spiel ausbremst, solange ein Fenster darüberliegt
 - Aufnahme über den Video-Encoder der Grafikkarte (**NVIDIA NVENC, AMD AMF, Intel Quick Sync**), kostet im Spiel kaum Leistung. Die passende Grafikkarte wird automatisch erkannt.
 - **Systemsound + Mikrofon** in einer Tonspur, Lautstärke getrennt einstellbar
@@ -46,6 +46,7 @@ Deinstallieren geht über *Einstellungen → Apps → Installierte Apps → Repl
 | Aktion | So geht's |
 |---|---|
 | Letzte 3 Minuten speichern | **Druck**-Taste (oder Doppelklick aufs Tray-Symbol) |
+| Andere Speichern-Taste | Tray-Menü → *Speichern-Taste ändern ...*, dann die gewünschte Taste oder Kombination drücken (z. B. **F9** oder **Alt+F10**). Gilt sofort, ohne Neustart. Esc bricht ab. |
 | Clips ansehen | Tray-Menü → *Replays-Ordner öffnen* (Standard: `Videos\Replays`) |
 | Beenden | Tray-Menü → *Beenden* oder **Strg+Alt+F10** |
 | Clip zuschneiden (Plus) | Tray-Menü → *Letzten Clip bearbeiten ...* |
@@ -75,7 +76,7 @@ Speicherort: `%APPDATA%\Replay-Recorder\settings.json` (dort liegt auch `recorde
 | Einstellung | Standard | Bedeutung |
 |---|---|---|
 | `replay_seconds` | `180` | Länge der gespeicherten Clips in Sekunden (60–900), auch im Tray-Menü unter *Aufnahmelänge* |
-| `hotkey` / `hotkey_mods` | `PRINT` / `[]` | Taste zum Speichern, z.B. `F8` mit `["ALT"]` |
+| `hotkey` / `hotkey_mods` | `PRINT` / `[]` | Taste zum Speichern, z.B. `F8` mit `["ALT"]`. Einfacher über das Tray-Menü (*Speichern-Taste ändern*). |
 | `fps` | `60` | Bilder pro Sekunde |
 | `monitor` | `0` | 0 = Hauptmonitor |
 | `show_indicator` | `true` | Aufnahme-Symbol unten rechts im Bild (nicht im Video) |

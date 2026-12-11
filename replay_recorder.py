@@ -33,7 +33,7 @@ import soundcard as sc
 from PIL import Image, ImageDraw
 
 APP_NAME = "Replay-Recorder"
-APP_VERSION = "1.2.4"
+APP_VERSION = "1.3.0"
 
 # ============ STANDARD-EINSTELLUNGEN (werden von settings.json überschrieben) ============
 REPLAY_SECONDS = 180          # wie viele Sekunden gespeichert werden
@@ -79,7 +79,7 @@ SETTINGS_BROKEN = False
 # settings.json-Schlüssel -> (Variable, Typ, Erklärung)
 CONFIG = {
     "replay_seconds": ("REPLAY_SECONDS", int, "Wie viele Sekunden gespeichert werden, 60 bis 900 (180 = 3 Minuten), auch im Tray-Menü"),
-    "hotkey": ("HOTKEY", str, "Taste zum Speichern: PRINT (Druck), F1-F24, PAUSE, SCROLL, INSERT, HOME, END oder ein Buchstabe"),
+    "hotkey": ("HOTKEY", str, "Taste zum Speichern (einfacher im Tray-Menü unter 'Speichern-Taste ändern'): PRINT (Druck), F1-F24, PAUSE, SCROLL, INSERT, HOME, END, DELETE, PAGEUP, PAGEDOWN, NUM0-NUM9, ein Buchstabe oder eine Ziffer"),
     "hotkey_mods": ("HOTKEY_MODS", list, 'Zusatztasten zum Speichern, z.B. [] oder ["ALT"] oder ["CTRL", "SHIFT"]'),
     "quit_hotkey": ("QUIT_HOTKEY", str, "Beenden mit Strg+Alt+diese Taste"),
     "fps": ("FPS", int, "Bilder pro Sekunde (60 oder 30)"),
@@ -468,22 +468,80 @@ def length_label(seconds: int) -> str:
     return f"{m} min" if not s else f"{m}:{s:02d} min"
 
 
+SPECIAL_KEYS = {"PRINT": 0x2C, "PAUSE": 0x13, "SCROLL": 0x91, "INSERT": 0x2D, "HOME": 0x24,
+                "END": 0x23, "DELETE": 0x2E, "PAGEUP": 0x21, "PAGEDOWN": 0x22}
+KEY_LABELS = {"PRINT": "Druck", "DRUCK": "Druck", "PAUSE": "Pause", "SCROLL": "Rollen",
+              "INSERT": "Einfg", "HOME": "Pos1", "END": "Ende", "DELETE": "Entf",
+              "PAGEUP": "Bild auf", "PAGEDOWN": "Bild ab"}
+MOD_ORDER = ["CTRL", "ALT", "SHIFT", "WIN"]
+MOD_LABELS = {"CTRL": "Strg", "ALT": "Alt", "SHIFT": "Umschalt", "WIN": "Win"}
+# Virtuelle Tastencodes der Zusatztasten (links/rechts und allgemein)
+MOD_VKS = {0x10: "SHIFT", 0xA0: "SHIFT", 0xA1: "SHIFT", 0x11: "CTRL", 0xA2: "CTRL",
+           0xA3: "CTRL", 0x12: "ALT", 0xA4: "ALT", 0xA5: "ALT", 0x5B: "WIN", 0x5C: "WIN"}
+
+
 def key_label(name: str) -> str:
-    return {"PRINT": "Druck", "DRUCK": "Druck", "SCROLL": "Rollen",
-            "INSERT": "Einfg", "HOME": "Pos1", "END": "Ende"}.get(name.upper(), name.upper())
+    name = name.upper()
+    if name.startswith("NUM") and name[3:].isdigit():
+        return f"Num {name[3:]}"
+    return KEY_LABELS.get(name, name)
+
+
+def hotkey_label(mods=None, key=None) -> str:
+    """Anzeige wie "Alt+F10" (ohne Angaben: die eingestellte Speichern-Taste)."""
+    mods = HOTKEY_MODS if mods is None else mods
+    key = HOTKEY if key is None else key
+    ordered = [m for m in MOD_ORDER if m in {x.upper() for x in mods}]
+    return "+".join([MOD_LABELS[m] for m in ordered] + [key_label(key)])
 
 
 def vk_code(name: str) -> int:
     name = name.upper()
-    special = {"PRINT": 0x2C, "DRUCK": 0x2C, "PAUSE": 0x13, "SCROLL": 0x91,
-               "INSERT": 0x2D, "HOME": 0x24, "END": 0x23}
-    if name in special:
-        return special[name]
-    if name.startswith("F") and name[1:].isdigit():
+    if name == "DRUCK":
+        name = "PRINT"
+    if name in SPECIAL_KEYS:
+        return SPECIAL_KEYS[name]
+    if name.startswith("F") and name[1:].isdigit() and 1 <= int(name[1:]) <= 24:
         return 0x70 + int(name[1:]) - 1
-    if len(name) == 1:
+    if name.startswith("NUM") and name[3:].isdigit() and len(name) == 4:
+        return 0x60 + int(name[3:])
+    if len(name) == 1 and (name.isascii() and name.isalnum()):
         return ord(name)
     raise ValueError(f"Unbekannte Taste: {name}")
+
+
+def key_name(vk: int):
+    """Name für settings.json zu einem Tastencode, oder None (Taste nicht erlaubt)."""
+    for name, code in SPECIAL_KEYS.items():
+        if code == vk:
+            return name
+    if 0x70 <= vk <= 0x87:
+        return f"F{vk - 0x6F}"
+    if 0x41 <= vk <= 0x5A or 0x30 <= vk <= 0x39:
+        return chr(vk)
+    if 0x60 <= vk <= 0x69:
+        return f"NUM{vk - 0x60}"
+    return None
+
+
+def hotkey_problem(mods, key, try_register=True):
+    """Warum diese Kombination nicht geht (Text), oder None, wenn sie passt."""
+    mods = [m for m in MOD_ORDER if m in mods]
+    if [m.upper() for m in HOTKEY_MODS] == mods and HOTKEY.upper() == key:
+        return None  # ist schon eingestellt
+    typing = len(key) == 1 or key.startswith("NUM")
+    if typing and not {"CTRL", "ALT", "WIN"} & set(mods):
+        return ("Buchstaben und Zahlen bitte mit Strg oder Alt kombinieren, "
+                "sonst kann man sie nirgends mehr tippen.")
+    if set(mods) == {"CTRL", "ALT"} and key == QUIT_HOTKEY.upper():
+        return f"{hotkey_label(mods, key)} beendet schon den Replay-Recorder."
+    if try_register:  # kurz probeweise belegen: Ist sie noch frei?
+        flags = sum(MOD[m] for m in mods) | MOD_NOREPEAT
+        if not user32.RegisterHotKey(None, 0xBFFF, flags, vk_code(key)):
+            return (f"{hotkey_label(mods, key)} ist schon von Windows oder einem anderen "
+                    "Programm belegt.")
+        user32.UnregisterHotKey(None, 0xBFFF)
+    return None
 
 
 def find_ffmpeg() -> str:
@@ -1400,6 +1458,265 @@ class Indicator(threading.Thread):
         return self._cache[key]
 
 
+class _KBDLLHOOKSTRUCT(ctypes.Structure):
+    _fields_ = [("vkCode", wt.DWORD), ("scanCode", wt.DWORD), ("flags", wt.DWORD),
+                ("time", wt.DWORD), ("dwExtraInfo", ctypes.c_size_t)]
+
+
+HOOKPROC = ctypes.WINFUNCTYPE(ctypes.c_ssize_t, ctypes.c_int, wt.WPARAM, wt.LPARAM)
+
+
+class KeyCapture:
+    """Kleines Fenster "Taste drücken ...": Die nächste Taste oder Kombination wird die
+    neue Speichern-Taste. Solange das Fenster offen ist, fängt ein Tastatur-Hook alle Tasten
+    ab (auch Druck oder Alt, die sonst Screenshot bzw. Menüs auslösen würden). Der Hook ist
+    nur in diesen Sekunden aktiv."""
+
+    TIMEOUT = 20      # Sekunden, dann Abbruch
+    WIDTH, HEIGHT = 520, 176
+    WM_APP_REDRAW, WM_APP_QUIT = 0x8001, 0x8002
+
+    def __init__(self, try_register=True):
+        self.try_register = try_register
+        self.held = set()        # gedrückte Zusatztasten (Namen)
+        self.swallowed = set()   # Tastencodes, deren Drücken abgefangen wurde
+        self.result = None       # (Zusatztasten, Taste), False = abgebrochen
+        self.message = ""        # Hinweis, warum die letzte Taste nicht geht
+        self.tid = None
+        self._done_at = None
+
+    # --- Ablauf (ohne Windows-Teil, damit testbar) ---
+    def feed(self, vk, down):
+        """Ein Tastenereignis verarbeiten. Gibt True zurück, wenn es abgefangen wird."""
+        if down:
+            self.swallowed.add(vk)
+            if self.result is not None:
+                return True
+            mod = MOD_VKS.get(vk)
+            if mod:
+                self.held.add(mod)
+                self.message = ""
+                return True
+            if vk == 0x1B and not self.held:  # Esc
+                self.result = False
+                return True
+            name = key_name(vk)
+            mods = [m for m in MOD_ORDER if m in self.held]
+            if name is None:
+                self.message = "Diese Taste geht leider nicht, bitte eine andere."
+                return True
+            problem = hotkey_problem(mods, name, self.try_register)
+            if problem:
+                self.message = problem
+                return True
+            self.result = (mods, name)
+            return True
+        if vk in self.swallowed:  # Loslassen nur abfangen, wenn das Drücken abgefangen wurde
+            self.swallowed.discard(vk)
+            mod = MOD_VKS.get(vk)
+            if mod and not any(MOD_VKS.get(v) == mod for v in self.swallowed):
+                self.held.discard(mod)
+            return True
+        return False
+
+    def finished(self):
+        """Fertig, sobald ein Ergebnis da ist und alle abgefangenen Tasten losgelassen sind."""
+        return self.result is not None and not self.swallowed
+
+    def image(self, scale=1.0):
+        """Fensterinhalt als RGBA-Bild."""
+        from PIL import ImageFont
+        w, h = round(self.WIDTH * scale), round(self.HEIGHT * scale)
+        big = 4  # größer zeichnen, dann verkleinern (glatte Kanten)
+        img = Image.new("RGBA", (w * big, h * big), (0, 0, 0, 0))
+        d = ImageDraw.Draw(img)
+        k = scale * big
+
+        def font(px, bold=False):
+            try:
+                return ImageFont.truetype("segoeuib.ttf" if bold else "segoeui.ttf", round(px * k))
+            except OSError:
+                return ImageFont.load_default(round(px * k))
+
+        d.rounded_rectangle((0, 0, w * big - 1, h * big - 1), radius=round(14 * k),
+                            fill=(32, 32, 32, 245), outline=(90, 90, 90, 255),
+                            width=max(1, round(1.5 * k)))
+        d.ellipse((20 * k, 22 * k, 34 * k, 36 * k), fill=(220, 30, 30, 255))
+        d.text((44 * k, 16 * k), "Speichern-Taste festlegen", font=font(17, True),
+               fill=(240, 240, 240, 255))
+        if self.result:
+            main, color = hotkey_label(*self.result), (120, 220, 120, 255)
+        elif self.held:
+            main, color = hotkey_label(self.held, "").rstrip("+") + " + …", (255, 255, 255, 255)
+        else:
+            main, color = "Taste drücken …", (255, 255, 255, 255)
+        d.text((20 * k, 52 * k), main, font=font(32, True), fill=color)
+        if self.result:
+            hint, hcolor = "Wird übernommen.", (170, 170, 170, 255)
+        elif self.message:
+            hint, hcolor = self.message, (255, 140, 120, 255)
+        else:
+            hint, hcolor = ("Eine Taste wie Druck oder F9, oder eine Kombination "
+                            "wie Alt+F10."), (170, 170, 170, 255)
+        f = font(14)
+        lines, line = [], ""
+        for word in hint.split():  # auf die Fensterbreite umbrechen
+            test = f"{line} {word}".strip()
+            if d.textlength(test, font=f) > (self.WIDTH - 40) * k and line:
+                lines.append((line, hcolor))
+                line = word
+            else:
+                line = test
+        lines.append((line, hcolor))
+        if not self.result:
+            lines.append(("Esc bricht ab.", (170, 170, 170, 255)))
+        for i, (text, color) in enumerate(lines[:3]):
+            d.text((20 * k, (110 + i * 20) * k), text, font=f, fill=color)
+        return img.resize((w, h), Image.LANCZOS)
+
+    # --- Windows-Teil ---
+    def run(self):
+        """Fenster zeigen und warten. Gibt (Zusatztasten, Taste) oder None zurück."""
+        u32, gdi = ctypes.WinDLL("user32"), ctypes.WinDLL("gdi32")
+        k32 = ctypes.WinDLL("kernel32")
+        u32.DefWindowProcW.argtypes = [wt.HWND, wt.UINT, wt.WPARAM, wt.LPARAM]
+        u32.DefWindowProcW.restype = ctypes.c_ssize_t
+        u32.CreateWindowExW.restype = wt.HWND
+        u32.CreateWindowExW.argtypes = [wt.DWORD, wt.LPCWSTR, wt.LPCWSTR, wt.DWORD,
+                                        ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int,
+                                        wt.HWND, wt.HMENU, wt.HINSTANCE, wt.LPVOID]
+        u32.UpdateLayeredWindow.argtypes = [wt.HWND, wt.HDC, ctypes.POINTER(wt.POINT),
+                                            ctypes.POINTER(wt.SIZE), wt.HDC,
+                                            ctypes.POINTER(wt.POINT), wt.COLORREF,
+                                            ctypes.POINTER(_BLENDFUNCTION), wt.DWORD]
+        u32.SetWindowPos.argtypes = [wt.HWND, wt.HWND, ctypes.c_int, ctypes.c_int,
+                                     ctypes.c_int, ctypes.c_int, wt.UINT]
+        u32.SetWindowDisplayAffinity.argtypes = [wt.HWND, wt.DWORD]
+        u32.SetTimer.argtypes = [wt.HWND, ctypes.c_size_t, wt.UINT, ctypes.c_void_p]
+        u32.DestroyWindow.argtypes = [wt.HWND]
+        u32.PostMessageW.argtypes = [wt.HWND, wt.UINT, wt.WPARAM, wt.LPARAM]
+        u32.MonitorFromPoint.restype = wt.HANDLE
+        u32.MonitorFromPoint.argtypes = [wt.POINT, wt.DWORD]
+        u32.GetMonitorInfoW.argtypes = [wt.HANDLE, ctypes.POINTER(_MONITORINFO)]
+        u32.SetWindowsHookExW.restype = wt.HANDLE
+        u32.SetWindowsHookExW.argtypes = [ctypes.c_int, HOOKPROC, wt.HINSTANCE, wt.DWORD]
+        u32.CallNextHookEx.restype = ctypes.c_ssize_t
+        u32.CallNextHookEx.argtypes = [wt.HANDLE, ctypes.c_int, wt.WPARAM, wt.LPARAM]
+        u32.UnhookWindowsHookEx.argtypes = [wt.HANDLE]
+        gdi.CreateDIBSection.restype = wt.HBITMAP
+        gdi.CreateDIBSection.argtypes = [wt.HDC, ctypes.c_void_p, wt.UINT,
+                                         ctypes.POINTER(ctypes.c_void_p), wt.HANDLE, wt.DWORD]
+        gdi.CreateCompatibleDC.restype = wt.HDC
+        gdi.CreateCompatibleDC.argtypes = [wt.HDC]
+        gdi.SelectObject.restype = wt.HANDLE
+        gdi.SelectObject.argtypes = [wt.HDC, wt.HANDLE]
+        gdi.DeleteObject.argtypes = [wt.HANDLE]
+        gdi.DeleteDC.argtypes = [wt.HDC]
+        k32.GetModuleHandleW.restype = wt.HINSTANCE
+
+        self.tid = k32.GetCurrentThreadId()
+        hinst = k32.GetModuleHandleW(None)
+        proc = WNDPROC(lambda h, m, w, l: u32.DefWindowProcW(h, m, w, l))
+        wc = _WNDCLASSEXW(cbSize=ctypes.sizeof(_WNDCLASSEXW), lpfnWndProc=proc,
+                          hInstance=hinst, lpszClassName="ReplayRecorderKeyCapture")
+        u32.RegisterClassExW(ctypes.byref(wc))
+        # LAYERED | TRANSPARENT | TOPMOST | TOOLWINDOW | NOACTIVATE
+        hwnd = u32.CreateWindowExW(0x80000 | 0x20 | 0x8 | 0x80 | 0x8000000,
+                                   "ReplayRecorderKeyCapture", "Replay-Recorder", 0x80000000,
+                                   0, 0, 1, 1, None, None, hinst, None)
+        if not hwnd:
+            return None
+        u32.SetWindowDisplayAffinity(hwnd, 0x11)  # nicht in Aufnahmen
+
+        # Mitte des Monitors mit dem Mauszeiger (dort wurde das Tray-Menü geöffnet)
+        pt = wt.POINT()
+        u32.GetCursorPos(ctypes.byref(pt))
+        mon = u32.MonitorFromPoint(pt, 2)
+        mi = _MONITORINFO(cbSize=ctypes.sizeof(_MONITORINFO))
+        u32.GetMonitorInfoW(mon, ctypes.byref(mi))
+        dpi_x, dpi_y = wt.UINT(96), wt.UINT(96)
+        try:
+            ctypes.windll.shcore.GetDpiForMonitor(mon, 0, ctypes.byref(dpi_x), ctypes.byref(dpi_y))
+        except (AttributeError, OSError):
+            pass
+        scale = dpi_x.value / 96
+        work = mi.rcWork
+        w, h = round(self.WIDTH * scale), round(self.HEIGHT * scale)
+        x = work.left + (work.right - work.left - w) // 2
+        y = work.top + (work.bottom - work.top - h) // 2
+
+        def draw():
+            px = np.asarray(self.image(scale), dtype=np.float32)
+            a = px[..., 3:4] / 255
+            bgra = np.ascontiguousarray(
+                np.concatenate([px[..., 2::-1] * a, px[..., 3:4]], axis=2).round().astype(np.uint8))
+            bih = _BITMAPINFOHEADER(biSize=ctypes.sizeof(_BITMAPINFOHEADER), biWidth=w,
+                                    biHeight=-h, biPlanes=1, biBitCount=32)
+            bits = ctypes.c_void_p()
+            hbm = gdi.CreateDIBSection(None, ctypes.byref(bih), 0, ctypes.byref(bits), None, 0)
+            ctypes.memmove(bits, bgra.ctypes.data, bgra.nbytes)
+            hdc = gdi.CreateCompatibleDC(None)
+            old = gdi.SelectObject(hdc, hbm)
+            u32.UpdateLayeredWindow(hwnd, None, ctypes.byref(wt.POINT(x, y)),
+                                    ctypes.byref(wt.SIZE(w, h)), hdc, ctypes.byref(wt.POINT(0, 0)),
+                                    0, ctypes.byref(_BLENDFUNCTION(0, 0, 255, 1)), 2)
+            gdi.SelectObject(hdc, old)
+            gdi.DeleteDC(hdc)
+            gdi.DeleteObject(hbm)
+            u32.SetWindowPos(hwnd, wt.HWND(-1), 0, 0, 0, 0, 0x1 | 0x2 | 0x10 | 0x40)
+
+        def on_key(code, wparam, lparam):
+            if code == 0:
+                info = ctypes.cast(lparam, ctypes.POINTER(_KBDLLHOOKSTRUCT)).contents
+                down = wparam in (0x100, 0x104)   # WM_KEYDOWN, WM_SYSKEYDOWN
+                if down or wparam in (0x101, 0x105):
+                    before = (self.result, frozenset(self.held), self.message)
+                    swallow = self.feed(info.vkCode, down)
+                    if (self.result, frozenset(self.held), self.message) != before:
+                        u32.PostMessageW(hwnd, self.WM_APP_REDRAW, 0, 0)
+                    if self.finished():
+                        u32.PostMessageW(hwnd, self.WM_APP_QUIT, 0, 0)
+                    if swallow:
+                        return 1
+            return u32.CallNextHookEx(None, code, wparam, lparam)
+
+        hook_proc = HOOKPROC(on_key)
+        hook = u32.SetWindowsHookExW(13, hook_proc, hinst, 0)  # WH_KEYBOARD_LL
+        try:
+            if not hook:
+                return None
+            draw()
+            u32.SetTimer(hwnd, 1, self.TIMEOUT * 1000, None)  # Abbruch nach 20 s
+            u32.SetTimer(hwnd, 2, 250, None)                  # Nachlauf prüfen
+            msg = wt.MSG()
+            while u32.GetMessageW(ctypes.byref(msg), None, 0, 0) > 0:
+                if msg.message == self.WM_APP_REDRAW:
+                    draw()
+                    if self.result and self._done_at is None:
+                        self._done_at = time.monotonic()
+                elif msg.message == self.WM_APP_QUIT:
+                    break
+                elif msg.message == 0x113:  # WM_TIMER
+                    if msg.wParam == 1 and self.result is None:
+                        self.result = False
+                        break
+                    # Ergebnis da, aber eine Taste klemmt im "abgefangen"-Zustand: nach 2 s
+                    # trotzdem fertig (die Taste wird dann nicht mehr abgefangen).
+                    if self._done_at and time.monotonic() - self._done_at > 2:
+                        break
+                else:
+                    u32.TranslateMessage(ctypes.byref(msg))
+                    u32.DispatchMessageW(ctypes.byref(msg))
+            if self.result:
+                time.sleep(0.5)  # Ergebnis kurz zeigen
+        finally:
+            if hook:
+                u32.UnhookWindowsHookEx(hook)
+            u32.DestroyWindow(hwnd)
+            u32.UnregisterClassW("ReplayRecorderKeyCapture", hinst)
+        return self.result or None
+
+
 class TrayIcon(pystray.Icon):
     """pystray lädt das Symbol in der großen Standardgröße, Windows verkleinert es dann
     noch einmal für den Infobereich. Hier wird es direkt in der Tray-Größe geladen."""
@@ -1449,12 +1766,34 @@ class HotkeyThread(threading.Thread):
         self.tid = None
         self.ready = threading.Event()
         self.error = None
+        self._request = None     # (Zusatztasten, Taste) für rebind()
+        self._answer = threading.Event()
+        self._ok = False
+
+    WM_APP_REBIND = 0x8001
+
+    def rebind(self, mods, key):
+        """Speichern-Taste wechseln (aus einem anderen Thread). True, wenn es geklappt hat."""
+        self._request = (mods, key)
+        self._answer.clear()
+        user32.PostThreadMessageW(self.tid, self.WM_APP_REBIND, 0, 0)
+        return self._answer.wait(5) and self._ok
+
+    def _do_rebind(self):
+        mods, key = self._request
+        user32.UnregisterHotKey(None, 1)
+        flags = sum(MOD[m.upper()] for m in mods) | MOD_NOREPEAT
+        self._ok = bool(user32.RegisterHotKey(None, 1, flags, vk_code(key)))
+        if not self._ok:  # alte Taste wieder belegen
+            old = sum(MOD[m.upper()] for m in HOTKEY_MODS) | MOD_NOREPEAT
+            user32.RegisterHotKey(None, 1, old, vk_code(HOTKEY))
+        self._answer.set()
 
     def run(self):
         self.tid = kernel32.GetCurrentThreadId()
         mods = sum(MOD[m.upper()] for m in HOTKEY_MODS) | MOD_NOREPEAT
         if not user32.RegisterHotKey(None, 1, mods, vk_code(HOTKEY)):
-            self.error = (f"Die Taste {key_label(HOTKEY)} ist schon belegt.\n"
+            self.error = (f"Die Taste {hotkey_label()} ist schon belegt.\n"
                           "Läuft der Replay-Recorder vielleicht schon (Symbol im Tray)?")
             self.ready.set()
             return
@@ -1463,7 +1802,9 @@ class HotkeyThread(threading.Thread):
         self.ready.set()
         msg = wt.MSG()
         while user32.GetMessageW(ctypes.byref(msg), None, 0, 0) > 0:
-            if msg.message == WM_HOTKEY:
+            if msg.message == self.WM_APP_REBIND:
+                self._do_rebind()
+            elif msg.message == WM_HOTKEY:
                 if msg.wParam == 1:
                     threading.Thread(target=self.rec.save, daemon=True).start()
                 elif msg.wParam == 2:
@@ -1496,8 +1837,10 @@ def main():
         message_box(e)
         return
 
-    combo = "+".join(HOTKEY_MODS + [key_label(HOTKEY)])
-    icon = TrayIcon("ReplayRecorder", ICON_REC, f"Replay-Recorder: nimmt auf ({combo} = speichern)")
+    def tray_title():
+        return f"Replay-Recorder: nimmt auf ({hotkey_label()} = speichern)"
+
+    icon = TrayIcon("ReplayRecorder", ICON_REC, tray_title())
     def notify(title, text):
         # Spiel nicht stören: Ton und Symbol reichen als Rückmeldung. Auch wenn das Spiel
         # gerade nicht aktiv ist, aber den aufgenommenen Monitor füllt (zwei Monitore).
@@ -1595,8 +1938,8 @@ def main():
             KEEP_SEGMENTS = seconds // SEGMENT_SECONDS + 4
             save_settings("REPLAY_SECONDS")
             print(f"Aufnahmelänge: {length_label(seconds)}")
-            icon.title = f"Replay-Recorder: nimmt auf ({combo} = speichern)"
-            text = f"{combo} speichert jetzt die letzten {length_label(seconds)}."
+            icon.title = tray_title()
+            text = f"{hotkey_label()} speichert jetzt die letzten {length_label(seconds)}."
             size = rec.estimate_bytes(seconds)
             if size:
                 free = shutil.disk_usage(tempfile.gettempdir()).free
@@ -1732,6 +2075,38 @@ def main():
         else:
             icon.notify("Speichere zuerst einen Replay.", "Noch keine Clips")
 
+    capturing = threading.Lock()
+
+    def change_hotkey(*_):
+        """Neue Speichern-Taste: Fenster zeigen, nächste Taste/Kombination übernehmen."""
+        def run():
+            global HOTKEY, HOTKEY_MODS
+            if not capturing.acquire(blocking=False):
+                return  # Fenster ist schon offen
+            try:
+                result = KeyCapture().run()
+                if not result:
+                    return
+                mods, key = result
+                if mods == [m.upper() for m in HOTKEY_MODS] and key == HOTKEY.upper():
+                    return
+                old = hotkey_label()
+                if not hotkeys.rebind(mods, key):
+                    message_box(f"{hotkey_label(mods, key)} konnte nicht belegt werden. "
+                                f"Es bleibt bei {old}.", "Speichern-Taste")
+                    return
+                HOTKEY, HOTKEY_MODS = key, mods
+                save_settings("HOTKEY", "HOTKEY_MODS")
+                print(f"Speichern-Taste: {hotkey_label()} (vorher {old})")
+                icon.title = tray_title()
+                icon.notify(f"{hotkey_label()} speichert jetzt die letzten "
+                            f"{length_label(REPLAY_SECONDS)}.", "Speichern-Taste geändert")
+            except Exception as e:
+                print(f"Speichern-Taste ändern fehlgeschlagen: {e!r}")
+            finally:
+                capturing.release()
+        threading.Thread(target=run, daemon=True).start()
+
     def edit_settings(*_):
         if not os.path.exists(SETTINGS_FILE):
             save_settings()
@@ -1740,7 +2115,8 @@ def main():
                     "damit die Änderungen wirken.", "Einstellungen")
 
     icon.menu = pystray.Menu(
-        pystray.MenuItem(lambda item: f"Letzte {length_label(REPLAY_SECONDS)} speichern ({combo})",
+        pystray.MenuItem(lambda item: f"Letzte {length_label(REPLAY_SECONDS)} speichern "
+                         f"({hotkey_label()})",
                          lambda *_: threading.Thread(target=rec.save, daemon=True).start(),
                          default=True),  # auch per Doppelklick aufs Symbol
         pystray.MenuItem("Letzten Clip bearbeiten ...", edit_latest, visible=EDITOR),
@@ -1763,6 +2139,8 @@ def main():
         pystray.MenuItem(lambda item: f"Encoder: {ENCODERS[rec.backend][0]}"
                          if rec.backend else "Encoder: -", None, enabled=False),
         pystray.Menu.SEPARATOR,
+        pystray.MenuItem(lambda item: f"Speichern-Taste ändern ({hotkey_label()}) ...",
+                         change_hotkey, enabled=lambda item: not hotkeys.error),
         pystray.MenuItem("Aufnahme-Symbol (im Vollbild nur kurz)", toggle_indicator,
                          checked=lambda item: SHOW_INDICATOR,
                          enabled=lambda item: not indicator.error),
@@ -1777,7 +2155,7 @@ def main():
     def on_ready(ic):
         ic.visible = True
         threading.Thread(target=watchdog, daemon=True).start()
-        print(f"Aufnahme läuft ({FPS} fps, Monitor {MONITOR}), Speichern mit {combo}.")
+        print(f"Aufnahme läuft ({FPS} fps, Monitor {MONITOR}), Speichern mit {hotkey_label()}.")
         if rec.driver_hint:  # Grafikkarte da, aber Treiber zu alt -> CPU-Ersatz läuft
             threading.Thread(target=message_box, daemon=True, args=(
                 rec.driver_hint + "\n\nBis dahin nimmt der Replay-Recorder mit dem Prozessor "
@@ -1787,7 +2165,7 @@ def main():
             ic.notify("settings.json enthält einen Fehler, es werden Standardwerte "
                       "benutzt. Bitte über 'Einstellungen bearbeiten' prüfen.", "Einstellungen")
         else:
-            ic.notify(f"{combo} speichert die letzten {length_label(REPLAY_SECONDS)}.",
+            ic.notify(f"{hotkey_label()} speichert die letzten {length_label(REPLAY_SECONDS)}.",
                       "Replay-Recorder läuft")
 
     try:
