@@ -16,16 +16,20 @@ RED, ORANGE, GRAY = (220, 30, 30, 255), (255, 170, 0, 255), (130, 130, 130, 255)
 ICON_SIZES = [(s, s) for s in (16, 20, 24, 32, 40, 48, 64, 128, 256)]
 
 
-def make_icon(color, size=256) -> Image.Image:
-    """Rundes Aufnahme-Symbol (farbiger Punkt im dunklen Ring). Wird 4-fach größer gezeichnet
+def make_icon(color, size=256, recording=False) -> Image.Image:
+    """Rundes Aufnahme-Symbol (farbiger Punkt im dunklen Ring). Bei einer laufenden normalen
+    Aufnahme umgekehrt: ganz in der Farbe, mit weißem Punkt in der Mitte. Wird 4-fach größer gezeichnet
     und dann verkleinert, damit die Kanten auch auf hochauflösenden Bildschirmen glatt sind."""
     big = size * 4
     k = big / 64  # Maße unten in einem 64er-Raster
     img = Image.new("RGBA", (big, big), (0, 0, 0, 0))
     d = ImageDraw.Draw(img)
-    d.ellipse((2 * k, 2 * k, 62 * k, 62 * k), fill=(30, 30, 30, 255),
+    d.ellipse((2 * k, 2 * k, 62 * k, 62 * k), fill=color if recording else (30, 30, 30, 255),
               outline=(230, 230, 230, 255), width=round(4 * k))
-    d.ellipse((16 * k, 16 * k, 48 * k, 48 * k), fill=color)
+    if recording:
+        d.ellipse((21 * k, 21 * k, 43 * k, 43 * k), fill=(255, 255, 255, 255))
+    else:
+        d.ellipse((16 * k, 16 * k, 48 * k, 48 * k), fill=color)
     return img.resize((size, size), Image.LANCZOS)
 
 
@@ -45,7 +49,7 @@ class Indicator(threading.Thread):
         super().__init__(daemon=True, name="Aufnahme-Symbol")
         self.monitor = monitor
         self.enabled = enabled    # vom Nutzer eingeschaltet
-        self.state = "rec"        # "rec", "save" oder etwas anderes (dann unsichtbar)
+        self.state = "rec"        # "rec", "record", "save" oder etwas anderes (dann unsichtbar)
         self.error = None
         self.ready = threading.Event()
         self.window = None
@@ -56,7 +60,8 @@ class Indicator(threading.Thread):
 
     # --- von anderen Threads aus aufrufen ---
     def set_state(self, state):
-        if state == "save" and self.state != "save":  # Tastendruck auch im Spiel bestätigen
+        # Tastendruck auch im Spiel bestätigen (nach "save" geht es nur normal weiter)
+        if state != self.state and (state == "save" or state == "record" and self.state != "save"):
             self._flash_until = time.monotonic() + self.FLASH
         self.state = state
         self._post(self.WM_STATE)
@@ -136,7 +141,7 @@ class Indicator(threading.Thread):
             self._shown = None
 
     def _update(self):
-        if not self.enabled or self.state not in ("rec", "save"):
+        if not self.enabled or self.state not in ("rec", "record", "save"):
             self._hide()
             return
         x, y, size, full = self.position()
@@ -158,6 +163,6 @@ class Indicator(threading.Thread):
             if self._ticks % 5 == 0:  # ab und zu wieder nach ganz oben
                 self.window.to_top()
             return
-        self.window.draw(make_icon(ORANGE if self.state == "save" else RED, size), x, y,
-                         self.OPACITY)
+        self.window.draw(make_icon(ORANGE if self.state == "save" else RED, size,
+                                   recording=self.state == "record"), x, y, self.OPACITY)
         self._shown = shown

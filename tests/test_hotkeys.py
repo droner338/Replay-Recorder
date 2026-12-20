@@ -1,3 +1,4 @@
+import time
 import unittest
 from unittest import mock
 
@@ -100,6 +101,35 @@ class ThreadTest(unittest.TestCase):
         thread.stop()
         thread.join(5)
         self.assertTrue(hotkeys.is_free(mods, "F22"))
+
+    def test_record_key(self):
+        mods = ["CTRL", "ALT", "SHIFT"]
+        thread = hotkeys.HotkeyThread(mods, "F23", "F24", mock.Mock(), mock.Mock(),
+                                      record=(mods, "F21"), on_record=mock.Mock())
+        thread.start()
+        self.addCleanup(thread.stop)
+        self.assertTrue(thread.ready.wait(5))
+        self.assertTrue(thread.record_available)
+        for hotkey_id, action in ((thread.ID_SAVE, thread.on_save),
+                                  (thread.ID_RECORD, thread.on_record)):
+            hotkeys.user32.PostThreadMessageW(thread.tid, hotkeys.winapi.WM_HOTKEY, hotkey_id, 0)
+            deadline = time.monotonic() + 5
+            while not action.called and time.monotonic() < deadline:
+                time.sleep(0.01)
+            action.assert_called_once()
+        self.assertTrue(thread.rebind(mods, "F20", record=True))
+        self.assertTrue(hotkeys.is_free(mods, "F21"))
+        self.assertFalse(thread.rebind(mods, "F23", record=True))  # ist die Speichern-Taste
+        self.assertFalse(hotkeys.is_free(mods, "F20"))
+
+    def test_taken_record_key_does_not_stop_the_program(self):
+        self.start(["CTRL", "SHIFT"], "F21")
+        thread = hotkeys.HotkeyThread(["CTRL", "SHIFT"], "F20", "F24", mock.Mock(), mock.Mock(),
+                                      record=(["CTRL", "SHIFT"], "F21"), on_record=mock.Mock())
+        thread.start()
+        self.addCleanup(thread.stop)
+        self.assertTrue(thread.ready.wait(5))
+        self.assertEqual((thread.error, thread.record_available), (None, False))
 
     def test_taken_key_is_reported(self):
         first = self.start(["CTRL", "SHIFT"], "F23")

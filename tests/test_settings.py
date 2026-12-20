@@ -33,6 +33,14 @@ class SettingsTest(IsolatedTest):
         self.load(hotkey="QUATSCH", hotkey_mods=["HYPER"], quit_hotkey="")
         self.assertEqual((rr.HOTKEY, rr.HOTKEY_MODS, rr.QUIT_HOTKEY), ("PRINT", [], "F10"))
 
+    def test_record_key(self):
+        self.load(record_hotkey="")  # abgeschaltet
+        self.assertEqual(rr.record_label(), "")
+        for bad in ({"record_hotkey": "QUATSCH"}, {"record_hotkey": "R", "record_hotkey_mods": []}):
+            vars(rr).update(rr.DEFAULTS)
+            self.load(**bad)
+            self.assertEqual(rr.record_label(), "Strg+Umschalt+Druck")
+
     def test_plain_letter_is_refused(self):
         self.load(hotkey="A")
         self.assertEqual(rr.HOTKEY, "PRINT")
@@ -72,6 +80,7 @@ class SettingsTest(IsolatedTest):
 
     def test_labels(self):
         self.assertEqual([rr.length_label(s) for s in (180, 90)], ["3 min", "1:30 min"])
+        self.assertEqual([rr.duration_label(s) for s in (5, 754, 3754)], ["0:05", "12:34", "1:02:34"])
         self.assertEqual([rr.size_label(b) for b in (4.5e8, 1.55e9)], ["450 MB", "1,6 GB"])
 
     def test_clip_files_and_meta(self):

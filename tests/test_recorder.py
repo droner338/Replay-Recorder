@@ -1,3 +1,4 @@
+import json
 import os
 import re
 import threading
@@ -86,34 +87,45 @@ class BufferTest(IsolatedTest):
         self.rec.clean_buffer()
         self.assertEqual(rr.list_segments()[run.id], [2, 3, 4])
 
+    def test_recording_is_never_cleaned_up(self):
+        run = self.add_run(4000, 400)
+        self.rec.recording = {"start": run.start_of(50) + 1}
+        self.rec.clean_buffer()
+        self.assertEqual(rr.list_segments()[run.id], list(range(50, 400)))
+        self.assertEqual(self.rec.recording_bytes(), 350)
+        self.rec.recording = None
+        self.rec.clean_buffer()
+        self.assertLess(len(rr.list_segments()[run.id]), 30)
+
     def test_selection_by_time(self):
         run = self.add_run(100, 10)
-        parts = self.rec._parts_between(self.now - 55, self.now - 35)
+        parts = self.rec._parts_between(self.rec.runs, self.now - 55, self.now - 35)
         self.assertEqual(parts, [(run, [4, 5, 6])])
 
     def test_only_matching_runs_are_joined(self):
         a, b, c = self.add_run(60, 2, 40), self.add_run(40, 2, 20), self.add_run(20, 2)
         a.info = ("hevc", "1920x1080")
         b.info = c.info = ("hevc", "2560x1440")
-        parts = self.rec._matching_parts([(r, [0, 1]) for r in (a, b, c)])
-        self.assertEqual([run for run, _ in parts], [b, c])
+        groups = self.rec._split_parts([(r, [0, 1]) for r in (a, b, c)])
+        self.assertEqual([[run for run, _ in parts] for parts in groups], [[a], [b, c]])
 
     def test_unreadable_run_does_not_spoil_the_clip(self):
         # früher: Speichern schlug ganz fehl, wenn die Aufnahme gleich wieder abbrach
         good, empty = self.add_run(60, 4, 20), self.add_run(10, 1, 9)
         good.info = ("h264", "2560x1440")
         self.rec.ffmpeg = FFMPEG
-        self.assertEqual(self.rec._matching_parts([(good, [0, 1]), (empty, [0])]),
-                         [(good, [0, 1])])
+        self.assertEqual(self.rec._split_parts([(good, [0, 1]), (empty, [0])]),
+                         [[(good, [0, 1])]])
 
     def test_unreadable_last_segment_of_a_good_run(self):
         # Abbruch gleich nach einem Segmentwechsel: nur das leere Ende liegt im Zeitfenster
         run = self.add_run(60, 4, 20)
         run.info = ("h264", "2560x1440")
         self.rec.ffmpeg = FFMPEG
-        self.assertEqual(self.rec._matching_parts([(run, [3])]), [])
+        self.assertEqual(self.rec._split_parts([(run, [3])]), [])
         open(run.path(3), "w").close()
-        self.assertEqual(self.rec._parts_between(run.start_of(2) + 1, self.now), [(run, [2])])
+        self.assertEqual(self.rec._parts_between([run], run.start_of(2) + 1, self.now),
+                         [(run, [2])])
 
     def test_save_without_footage_reports_it(self):
         self.rec.notify = mock.Mock()
@@ -207,6 +219,129 @@ class RecordingTest(IsolatedTest):
         self.assertEqual(len(self.clips()), 3)
         self.assertIn("320x240", rr.run_ffmpeg([FFMPEG, "-i", self.clips()[0]]).stderr)
 
+    def wait_for_segment(self, index):
+        deadline = time.monotonic() + 20
+        while not os.path.exists(self.rec.runs[-1].path(index)):
+            self.assertLess(time.monotonic(), deadline)
+            time.sleep(0.05)
+
+    def test_recording_until_stopped(self):
+        """Länger als der Puffer, mit Abbruch und einem Replay mittendrin."""
+        self.patch(rr, REPLAY_SECONDS=2)
+        rec = self.rec
+        rec.start()
+        self.wait_for_segment(1)
+        began = time.time()
+        rec.toggle_recording()
+        self.assertEqual(rec.state, "record")
+        self.assertTrue(os.path.exists(os.path.join(rr.BUFFER_DIR, rr.RECORDING_FILE)))
+        self.wait_for_segment(5)
+        rec.save()
+        self.assertEqual(rec.state, "record")
+        rec.proc.kill()
+        rec.proc.wait(5)
+        rec.recover()
+        self.wait_for_segment(2)
+        rec.clean_buffer()
+        ended = time.time()
+        rec.toggle_recording()
+        self.assertEqual(rec.state, "rec")
+        recording, = [c for c in self.clips() if "Aufnahme_" in c]
+        length, frames, _, _ = durations(recording)
+        # beim Abbruch fehlen ein bis zwei Sekunden (Verzögerung von x264 beim Testbild)
+        self.assertTrue(ended - began - 5 < length < ended - began + 2.2, (length, ended - began))
+        self.assertGreater(length, 10)
+        self.assertGreater(frames, (length - 4) * rr.FPS)
+        self.assertEqual(rr.read_clip_meta()[os.path.basename(recording)]["game"], "Testspiel")
+        self.assertEqual(os.listdir(self.dir).count("buffer"), 1)
+        self.assertEqual([n for n in os.listdir(self.dir) if n.startswith("replay_rec")], [])
+        self.assertFalse(os.path.exists(os.path.join(rr.BUFFER_DIR, rr.RECORDING_FILE)))
+
+    def test_recording_from_pause_and_new_resolution(self):
+        rec = self.rec
+        rec.start()
+        rec.pause()
+        rec.begin_recording()
+        self.assertEqual(rec.state, "record")
+        self.wait_for_segment(2)
+        rec.size = "320x240"
+        rec.proc.kill()
+        rec.proc.wait(5)
+        rec.recover()
+        self.wait_for_segment(1)
+        rec.end_recording()
+        self.assertEqual(rec.state, "pause")  # wie vorher
+        names = sorted(os.path.basename(c) for c in self.clips())
+        self.assertEqual([n[-10:] for n in names], ["_Teil1.mp4", "_Teil2.mp4"])
+
+    def test_recording_survives_crash(self):
+        rec = self.rec
+        rec.start()
+        rec.begin_recording()
+        self.wait_for_segment(2)
+        rec.proc.kill()  # Absturz: niemand räumt auf oder beendet die Aufnahme
+        rec.proc.wait(5)
+        crashed = self.path("replay_recorder_buffer_99999999")
+        rec.stop(keep_buffer=True)
+        os.rename(rr.BUFFER_DIR, crashed)
+        path = os.path.join(crashed, rr.RECORDING_FILE)
+        with open(path, encoding="utf-8") as f:
+            info = json.load(f)
+        rr.write_json(path, {**info, "pid": 99999999})
+        with mock.patch.object(rr.tempfile, "gettempdir", return_value=self.dir):
+            rr.remove_leftovers()
+        self.assertTrue(os.path.exists(crashed))
+        fresh = rr.Recorder()
+        fresh.notify = mock.Mock()
+        fresh.finish_old_recordings()
+        clip, = self.clips()
+        self.assertGreater(durations(clip)[0], 3)
+        self.assertIn("gerettet", fresh.notify.call_args[0][1])
+        self.assertFalse(os.path.exists(crashed))
+        self.assertEqual(fresh.state, "rec")
+
+    def test_failed_recording_is_kept_for_next_start(self):
+        rec = self.rec
+        rec.notify = mock.Mock()
+        rec.start()
+        rec.begin_recording()
+        self.wait_for_segment(1)
+        with mock.patch.object(rec, "_join", side_effect=rr.RecorderError("kein Platz")):
+            rec.end_recording()
+        self.assertIn("nächsten Start", rec.notify.call_args[0][1])
+        with mock.patch.object(rr, "pid_alive", return_value=False):
+            rec.finish_old_recordings()
+        self.assertEqual(len(self.clips()), 1)
+
+    def test_shutdown_finishes_recording(self):
+        rec = self.rec
+        rec.start()
+        rec.begin_recording()
+        self.wait_for_segment(1)
+        rec.shutdown()
+        self.assertEqual(len(self.clips()), 1)
+        self.assertFalse(os.path.exists(rr.BUFFER_DIR))
+        rec.begin_recording()
+        self.assertIsNone(rec.recording)
+
+    def test_low_disk_space(self):
+        rec = self.rec
+        rec.notify = mock.Mock()
+        rec.start()
+        with mock.patch.object(rr, "DISK_RESERVE", 1e18):
+            rec.begin_recording()
+            self.assertIsNone(rec.recording)
+            self.assertIn("Platz", rec.notify.call_args[0][1])
+        rec.begin_recording()
+        self.wait_for_segment(1)
+        with mock.patch.object(rr, "DISK_RESERVE", 1e18):
+            rec._check_space()
+        deadline = time.monotonic() + 20
+        while not self.clips() and time.monotonic() < deadline:
+            time.sleep(0.05)
+        with rec._export_lock:
+            self.assertIn("knapp", rec.notify.call_args[0][1])
+
     def test_shutdown_finishes_running_save(self):
         # früher ging ein Clip verloren, wenn man während des Speicherns beendet hat
         self.rec.start()
@@ -276,7 +411,8 @@ class TrayTest(IsolatedTest):
 
     def setUp(self):
         super().setUp()
-        self.rec = mock.Mock(spec=rr.Recorder, state="rec", paused=False, backend="nvidia")
+        self.rec = mock.Mock(spec=rr.Recorder, state="rec", paused=False, backend="nvidia",
+                             recording=None, closing=False)
         self.rec.estimate_bytes.return_value = 4e8
         self.app = rr.TrayApp(self.rec)
         self.app.icon = mock.Mock()
@@ -291,13 +427,47 @@ class TrayTest(IsolatedTest):
         return found
 
     def test_pause_entry(self):
-        self.assertEqual(self.item("Aufnahme p").text, "Aufnahme pausieren")
+        self.assertEqual(self.item("Replay-Puffer").text, "Replay-Puffer pausieren")
         self.app.toggle_pause()
         self.rec.pause.assert_called_once()
         self.rec.paused = True
-        self.assertEqual(self.item("Aufnahme f").text, "Aufnahme fortsetzen")
+        self.assertEqual(self.item("Replay-Puffer").text, "Replay-Puffer fortsetzen")
         self.app.toggle_pause()
         self.rec.resume.assert_called_once()
+
+    def test_recording_entry(self):
+        self.assertEqual(self.item("Aufnahme s").text, "Aufnahme starten")
+        self.assertTrue(self.item("Videoformat").enabled)
+        self.rec.recording = {"start": time.time() - 754}
+        self.app.hotkeys.record_available = True
+        self.assertEqual(self.item("Aufnahme b").text,
+                         "Aufnahme beenden (läuft 12:34) (Strg+Umschalt+Druck)")
+        self.assertEqual(self.item("Aufnahme p").text, "Aufnahme pausieren")
+        self.assertFalse(self.item("Videoformat").enabled)
+        self.assertIn("beenden", self.app._title())
+
+    def test_change_keys(self):
+        self.app.hotkeys = mock.Mock(record_available=True)
+        for setting, record in (("HOTKEY", False), ("RECORD_HOTKEY", True)):
+            with mock.patch.object(rr.hotkeys, "KeyCapture") as capture:
+                capture.return_value.run.return_value = (["ALT"], f"F{5 + record}")
+                self.app.change_hotkey(setting)
+            self.app.hotkeys.rebind.assert_called_with(["ALT"], f"F{5 + record}", record)
+        self.assertEqual((rr.hotkey_label(), rr.record_label()), ("Alt+F5", "Alt+F6"))
+        check = capture.call_args[0][0]
+        self.assertIn("ist schon die Speichern-Taste", check(["ALT"], "F5"))
+
+    def test_quit_saves_first(self):
+        order = mock.Mock()
+        self.app.hotkeys = mock.Mock()
+        order.attach_mock(self.rec.shutdown, "shutdown")
+        order.attach_mock(self.app.icon.stop, "icon")
+        self.app.quit()
+        self.app.quit()
+        deadline = time.monotonic() + 5
+        while not self.app.icon.stop.called and time.monotonic() < deadline:
+            time.sleep(0.01)
+        self.assertEqual([c[0] for c in order.mock_calls], ["shutdown", "icon"])
 
     def test_volume_and_gate(self):
         self.item("Mikrofon-Lautstärke", "150").__call__(None)
@@ -309,7 +479,7 @@ class TrayTest(IsolatedTest):
         self.assertTrue(self.item("Mikrofon Noise Gate", "Eingemessen (-42").visible)
 
     def test_length_and_codec(self):
-        self.item("Aufnahmelänge", "5 min").__call__(None)
+        self.item("Replay-Länge", "5 min").__call__(None)
         self.assertEqual(rr.REPLAY_SECONDS, 300)
         self.assertIn("400 MB", self.app.icon.notify.call_args[0][0])
         self.item("Videoformat", "HEVC").__call__(None)
@@ -324,7 +494,7 @@ class TrayTest(IsolatedTest):
         self.app.icon.notify.assert_called_once_with("b", "a")
 
     def test_states_have_icon_and_title(self):
-        for state in ("rec", "save", "wait", "pause"):
+        for state in ("rec", "record", "save", "wait", "pause"):
             self.rec.state = state
             self.app._show_state(state)
             self.app.indicator.set_state.assert_called_with(state)

@@ -1,6 +1,7 @@
 """
 Replay-Recorder: nimmt den Bildschirm + Systemsound + Mikro dauerhaft in einen
-Ringpuffer auf und speichert per Hotkey die letzten N Sekunden als MP4.
+Ringpuffer auf und speichert per Hotkey die letzten N Sekunden als MP4. Aus demselben
+Puffer entstehen auch normale Aufnahmen, die laufen, bis man sie beendet.
 Läuft als Symbol im Infobereich (Tray) der Taskleiste.
 
 Video: ffmpeg ddagrab (Desktop Duplication, GPU) -> NVENC / AMF / Quick Sync / x264
@@ -43,6 +44,8 @@ APP_VERSION = "1.4.0"
 REPLAY_SECONDS = 180          # wie viele Sekunden gespeichert werden
 HOTKEY = "PRINT"              # Taste zum Speichern: PRINT (Druck), F1-F24, ...
 HOTKEY_MODS = []              # z.B. ["ALT"] oder ["CTRL", "SHIFT"]
+RECORD_HOTKEY = "PRINT"       # startet und beendet eine normale Aufnahme, "" = keine Taste
+RECORD_HOTKEY_MODS = ["CTRL", "SHIFT"]
 QUIT_HOTKEY = "F10"           # beendet das Programm (mit CTRL+ALT)
 FPS = 60
 MONITOR = 0                   # 0 = Hauptmonitor
@@ -78,10 +81,15 @@ EDITOR = importlib.util.find_spec("clip_editor") is not None
 BUFFER_DIR = os.path.join(tempfile.gettempdir(), f"replay_recorder_buffer_{os.getpid()}")
 SETTINGS_BROKEN = False
 
+# Normale Aufnahme: Diese Datei beschreibt sie. Stürzt das Programm oder der PC ab, wird die
+# Aufnahme damit beim nächsten Start fertig gespeichert.
+RECORDING_FILE = "recording.json"
+DISK_RESERVE = 2e9            # so viel Platz bleibt frei, vorher endet eine Aufnahme von selbst
+
 NO_WINDOW = subprocess.CREATE_NO_WINDOW  # keine schwarzen Konsolenfenster
 BELOW_NORMAL = subprocess.BELOW_NORMAL_PRIORITY_CLASS
 
-REPLAY_STEPS = [60, 120, 180, 300, 600, 900]  # Aufnahmelänge im Tray-Menü (1-15 min)
+REPLAY_STEPS = [60, 120, 180, 300, 600, 900]  # Replay-Länge im Tray-Menü (1-15 min)
 VOLUME_STEPS = [0.0, 0.5, 0.75, 1.0, 1.25, 1.5, 2.0, 3.0]
 GATE_STEPS = [(None, "Aus"), (-55, "Sehr leicht (-55 dB)"), (-50, "Leicht (-50 dB)"),
               (-45, "Mittel (-45 dB)"), (-40, "Stark (-40 dB)"), (-35, "Sehr stark (-35 dB)")]
@@ -111,6 +119,8 @@ CONFIG = {
     "replay_seconds": ("REPLAY_SECONDS", int, "Wie viele Sekunden gespeichert werden, 60 bis 900 (180 = 3 Minuten), auch im Tray-Menü"),
     "hotkey": ("HOTKEY", str, "Taste zum Speichern (einfacher im Tray-Menü unter 'Speichern-Taste ändern'): PRINT (Druck), F1-F24, PAUSE, SCROLL, INSERT, HOME, END, DELETE, PAGEUP, PAGEDOWN, NUM0-NUM9, ein Buchstabe oder eine Ziffer"),
     "hotkey_mods": ("HOTKEY_MODS", list, 'Zusatztasten zum Speichern, z.B. [] oder ["ALT"] oder ["CTRL", "SHIFT"]'),
+    "record_hotkey": ("RECORD_HOTKEY", str, 'Taste, die eine normale Aufnahme startet und beendet (einfacher im Tray-Menü unter "Aufnahme-Taste ändern"), "" = keine Taste'),
+    "record_hotkey_mods": ("RECORD_HOTKEY_MODS", list, 'Zusatztasten dazu, z.B. ["CTRL", "SHIFT"]'),
     "quit_hotkey": ("QUIT_HOTKEY", str, "Beenden mit Strg+Alt+diese Taste"),
     "fps": ("FPS", int, "Bilder pro Sekunde (60 oder 30)"),
     "monitor": ("MONITOR", int, "0 = Hauptmonitor, 1 = zweiter Monitor, ..."),
@@ -146,7 +156,7 @@ def _convert(name, kind, value):
     if kind is str:
         if not isinstance(value, str):
             raise TypeError("Text erwartet")
-        if name in ("HOTKEY", "QUIT_HOTKEY"):
+        if name in ("HOTKEY", "QUIT_HOTKEY") or name == "RECORD_HOTKEY" and value:
             hotkeys.vk_code(value)  # unbekannte Taste -> ValueError
         elif name == "OUTPUT_DIR":
             value = os.path.expandvars(os.path.expanduser(value.strip()))
@@ -203,7 +213,7 @@ def _read_settings_file():
 def load_settings():
     """settings.json laden (überschreibt die Standardwerte oben). Fehlt sie,
     wird sie mit allen Standardwerten angelegt."""
-    global CODEC, ENCODER, HOTKEY, HOTKEY_MODS, SETTINGS_BROKEN
+    global CODEC, ENCODER, HOTKEY, HOTKEY_MODS, RECORD_HOTKEY, RECORD_HOTKEY_MODS, SETTINGS_BROKEN
     data = _read_settings_file()
     SETTINGS_BROKEN = data is None
     data = data or {}
@@ -222,6 +232,10 @@ def load_settings():
     if hotkeys.is_typing_key(HOTKEY_MODS, HOTKEY):
         print(f"{hotkey_label()} allein geht nicht als Speichern-Taste, Standard wird benutzt")
         HOTKEY, HOTKEY_MODS = DEFAULTS["HOTKEY"], DEFAULTS["HOTKEY_MODS"]
+    if hotkeys.is_typing_key(RECORD_HOTKEY_MODS, RECORD_HOTKEY):
+        print(f"{record_label()} allein geht nicht als Aufnahme-Taste, Standard wird benutzt")
+        RECORD_HOTKEY = DEFAULTS["RECORD_HOTKEY"]
+        RECORD_HOTKEY_MODS = DEFAULTS["RECORD_HOTKEY_MODS"]
     if not SETTINGS_BROKEN and not all(k in data for k in CONFIG):
         save_settings()  # fehlende Einträge ergänzen, damit man alles sieht
 
@@ -258,8 +272,20 @@ def hotkey_label() -> str:
     return hotkeys.label(HOTKEY_MODS, HOTKEY)
 
 
+def record_label() -> str:
+    """Anzeige der Aufnahme-Taste, "" wenn keine eingestellt ist."""
+    return hotkeys.label(RECORD_HOTKEY_MODS, RECORD_HOTKEY) if RECORD_HOTKEY else ""
+
+
+def duration_label(seconds) -> str:
+    """Laufzeit: 754 -> 12:34, 3754 -> 1:02:34."""
+    minutes, s = divmod(int(seconds), 60)
+    hours, m = divmod(minutes, 60)
+    return f"{hours}:{m:02d}:{s:02d}" if hours else f"{m}:{s:02d}"
+
+
 def length_label(seconds: int) -> str:
-    """Anzeige der Aufnahmelänge: 180 -> 3 min, 90 -> 1:30 min."""
+    """Anzeige der Replay-Länge: 180 -> 3 min, 90 -> 1:30 min."""
     m, s = divmod(int(seconds), 60)
     return f"{m} min" if not s else f"{m}:{s:02d} min"
 
@@ -489,14 +515,15 @@ class Run:
     """Ein "Durchgang": ein ffmpeg-Start mit eigenen Segmentdateien (r000_seg_...). So bleibt
     der Puffer erhalten, wenn die Aufnahme kurz neu gestartet werden muss."""
 
-    def __init__(self, run_id, t0=None):
+    def __init__(self, run_id, t0=None, end=None, folder=None):
         self.id = run_id
         self.t0 = t0          # Uhrzeit, zu der das erste Segment begann
-        self.end = None       # Uhrzeit des Endes, None = läuft noch
+        self.end = end        # Uhrzeit des Endes, None = läuft noch
+        self.folder = folder  # None = Puffer
         self.info = None      # (Codec, Auflösung), für das Zusammenfügen
 
     def path(self, index):
-        return os.path.join(BUFFER_DIR, f"r{self.id:03d}_seg_{index:06d}.ts")
+        return os.path.join(self.folder or BUFFER_DIR, f"r{self.id:03d}_seg_{index:06d}.ts")
 
     def start_of(self, index):
         return self.t0 + index * SEGMENT_SECONDS
@@ -506,11 +533,11 @@ class Run:
         return min(end, self.end) if self.end else end
 
 
-def list_segments():
+def list_segments(folder=None):
     """Alle Segmentdateien im Puffer: {Durchgang: [Nummer, ...]}, zeitlich sortiert."""
     found = {}
     try:
-        names = os.listdir(BUFFER_DIR)
+        names = os.listdir(folder or BUFFER_DIR)
     except OSError:
         names = []
     for name in names:
@@ -524,7 +551,8 @@ def remove_leftovers():
     """Reste von abgestürzten früheren Läufen entfernen (nicht von laufenden)."""
     for old in glob.glob(os.path.join(tempfile.gettempdir(), "replay_recorder_buffer_*")):
         pid = old.rsplit("_", 1)[1]
-        if pid.isdigit() and not pid_alive(int(pid)):
+        if (pid.isdigit() and not pid_alive(int(pid))
+                and not os.path.exists(os.path.join(old, RECORDING_FILE))):
             shutil.rmtree(old, ignore_errors=True)
     for old in glob.glob(os.path.join(tempfile.gettempdir(), "replay_save_*")):
         try:
@@ -532,6 +560,22 @@ def remove_leftovers():
                 shutil.rmtree(old, ignore_errors=True)
         except OSError:
             pass
+
+
+def unfinished_recordings():
+    """Ordner mit Aufnahmen, die wegen eines Absturzes (oder voller Platte) nicht fertig
+    gespeichert wurden: [(Ordner, Beschreibung)]."""
+    found = []
+    for pattern in ("replay_recorder_buffer_*", "replay_recording_*"):
+        for path in glob.glob(os.path.join(os.path.dirname(BUFFER_DIR), pattern, RECORDING_FILE)):
+            try:
+                with open(path, encoding="utf-8") as f:
+                    info = json.load(f)
+                if not pid_alive(int(info["pid"])):
+                    found.append((os.path.dirname(path), info))
+            except (OSError, ValueError, KeyError, TypeError) as e:
+                print(f"Unvollständige Aufnahme nicht lesbar ({path}): {e!r}")
+    return found
 
 
 # ---------------------------------------------------------------- Aufnahme
@@ -554,17 +598,27 @@ class Recorder:
         self.save_lock = threading.Lock()
         self.restarting = False
         self.paused = False
+        self.closing = False               # Programm wird beendet
+        # Normale Aufnahme: {"start", "end", "game", "pid", "runs"}, None = keine. Ihre Segmente
+        # bleiben im Puffer, bis sie beendet und fertig gespeichert ist.
+        self.recording = None
+        self._pause_after = False          # war vor der Aufnahme pausiert
+        self._record_lock = threading.Lock()  # Starten/Beenden einer Aufnahme
+        self._export_lock = threading.Lock()  # Aufnahme wird zusammengefügt (kann dauern)
         self.on_state = lambda state: None         # Zustand hat sich geändert
         self.notify = lambda title, text: None     # Meldung für den Nutzer
 
     @property
     def state(self):
-        """"rec" = nimmt auf, "save" = speichert, "wait" = unterbrochen, "pause" = pausiert."""
-        if self.save_lock.locked():
+        """"rec" = Puffer läuft, "record" = normale Aufnahme läuft, "save" = speichert,
+        "wait" = unterbrochen, "pause" = pausiert."""
+        if self.save_lock.locked() or self._export_lock.locked():
             return "save"
         if self.paused:
             return "pause"
-        return "wait" if self.restarting else "rec"
+        if self.restarting:
+            return "wait"
+        return "record" if self.recording else "rec"
 
     def _state_changed(self):
         try:
@@ -719,6 +773,8 @@ class Recorder:
             time.sleep(0.05)
         run.t0 = time.time()  # Zeitbasis: Beginn des ersten Segments
         self.runs.append(run)
+        if self.recording:
+            self._write_recording_file()
 
     def _read_stderr(self, proc, video_started):
         """ffmpeg-Meldungen ins Log schreiben und Abbruch der Bildschirmaufnahme erkennen."""
@@ -761,10 +817,18 @@ class Recorder:
         self.runs = []
 
     def shutdown(self):
-        """Programmende: ein laufendes Speichern noch fertig werden lassen, dann aufräumen."""
-        if self.save_lock.locked():
-            print("Warte, bis der Clip fertig gespeichert ist ...")
-        self.save_lock.acquire(timeout=120)  # wird nicht mehr freigegeben: kein neues Speichern
+        """Programmende: eine Aufnahme beenden und laufendes Speichern fertig werden lassen,
+        dann aufräumen."""
+        if self.closing:
+            return
+        self.closing = True  # ab jetzt weder neue Aufnahmen noch Neustarts
+        self.end_recording()
+        if self.save_lock.locked() or self._export_lock.locked():
+            print("Warte, bis alles fertig gespeichert ist ...")
+        # Die Sperren werden nicht mehr freigegeben: kein neues Speichern
+        self._record_lock.acquire(timeout=60)
+        self._export_lock.acquire(timeout=1800)
+        self.save_lock.acquire(timeout=120)
         self.stop()
 
     # ---------- Neustart, Unterbrechung, Pause
@@ -781,9 +845,10 @@ class Recorder:
         self._state_changed()
         try:
             with self.lock:
-                self.stop()
+                keep = self.recording is not None  # eine laufende Aufnahme nie verwerfen
+                self.stop(keep_buffer=keep)
                 try:
-                    self.start()
+                    self.start(keep_buffer=keep)
                     return
                 except CaptureError as e:
                     print(f"Aufnahme kann gerade nicht starten: {e}")
@@ -803,7 +868,7 @@ class Recorder:
         try:
             while True:
                 with self.lock:
-                    if self.paused or self.healthy():
+                    if self.paused or self.closing or self.healthy():
                         return
                     self.stop(keep_buffer=True)
                     try:
@@ -881,6 +946,8 @@ class Recorder:
         current = self.runs[-1]
         latest = current.end or time.time()  # in der Pause den Puffer nicht leerlaufen lassen
         limit = latest - REPLAY_SECONDS - 3 * SEGMENT_SECONDS
+        if self.recording:  # alles seit dem Beginn der Aufnahme behalten
+            limit = min(limit, self.recording["start"])
         found = list_segments()
         for run in list(self.runs):
             indexes = found.get(run.id, [])
@@ -905,8 +972,196 @@ class Recorder:
                     print(f"Puffer aufräumen: {e!r}")
                 finally:
                     self.lock.release()
+            try:
+                self._check_space()
+            except Exception as e:
+                print(f"Speicherplatz prüfen: {e!r}")
 
-    # ---------- Speichern
+    # ---------- Normale Aufnahme
+    def _check_space(self):
+        """Aufnahme rechtzeitig beenden, bevor das Laufwerk voll ist."""
+        if self.recording and not self._record_lock.locked() and not self.enough_space():
+            print("Der Speicherplatz wird knapp.")
+            threading.Thread(target=self.end_recording, daemon=True, kwargs={
+                "reason": "Beendet, weil der Speicherplatz knapp wurde:"}).start()
+
+    def recording_bytes(self):
+        """Bisherige Größe der laufenden Aufnahme."""
+        recording, found, total = self.recording, list_segments(), 0
+        if not recording:
+            return 0
+        start = recording["start"]
+        for run in list(self.runs):
+            for i in found.get(run.id, []):
+                if run.end_of(i) > start:
+                    try:
+                        total += os.path.getsize(run.path(i))
+                    except OSError:
+                        pass
+        return total
+
+    def enough_space(self):
+        """Reicht der Platz, um die Aufnahme jetzt noch fertig zu speichern? Dafür liegt sie
+        kurz doppelt vor: als Abschnitte im Puffer und als fertige Datei."""
+        size = self.recording_bytes()
+        try:
+            return (shutil.disk_usage(os.path.dirname(BUFFER_DIR)).free > DISK_RESERVE
+                    and shutil.disk_usage(OUTPUT_DIR).free > size + DISK_RESERVE)
+        except OSError as e:
+            print(f"Freier Speicherplatz nicht lesbar: {e}")
+            return True
+
+    def _write_recording_file(self):
+        info = dict(self.recording, runs=[[run.id, run.t0, run.end] for run in self.runs])
+        try:
+            write_json(os.path.join(BUFFER_DIR, RECORDING_FILE), info)
+        except OSError as e:  # die Aufnahme läuft trotzdem, nur ohne Schutz vor Abstürzen
+            print(f"Aufnahme-Beschreibung nicht gespeichert: {e}")
+
+    def toggle_recording(self, pressed=None):
+        if self.recording:
+            self.end_recording(pressed)
+        else:
+            self.begin_recording(pressed)
+
+    def begin_recording(self, pressed=None):
+        """Normale Aufnahme beginnen. Sie läuft, bis end_recording() sie beendet."""
+        pressed = pressed or time.time()
+        if not self._record_lock.acquire(blocking=False):
+            print("Die vorige Aufnahme wird gerade beendet, bitte kurz warten ...")
+            return
+        try:
+            if self.recording or self.closing:
+                return
+            if not self.enough_space():
+                print("Aufnahme nicht gestartet: zu wenig Speicherplatz.")
+                winsound.MessageBeep(winsound.MB_ICONHAND)
+                self.notify("Aufnahme nicht gestartet", "Auf dem Laufwerk ist zu wenig Platz frei.")
+                return
+            game = foreground_game()
+            with self.lock:
+                self._pause_after = self.paused
+                self.recording = {"start": pressed, "end": None, "game": game,
+                                  "pid": os.getpid(), "runs": []}
+                self._write_recording_file()
+            print(f"[{datetime.now():%H:%M:%S}] Aufnahme gestartet.")
+            winsound.MessageBeep(winsound.MB_ICONASTERISK)
+        finally:
+            self._record_lock.release()
+        if self.paused:
+            self.resume()
+        self._state_changed()
+        self.notify("Aufnahme läuft", "Sie läuft, bis du sie beendest.")
+
+    def end_recording(self, pressed=None, reason=""):
+        """Normale Aufnahme beenden und als MP4 speichern."""
+        pressed = pressed or time.time()
+        if not self._record_lock.acquire(blocking=False):
+            return  # wird schon beendet
+        starting_or_ending = self._record_lock
+        try:
+            if not self.recording:
+                return
+            print(f"[{datetime.now():%H:%M:%S}] Aufnahme beendet, speichere ...")
+            winsound.MessageBeep(winsound.MB_ICONASTERISK)
+            with self._export_lock:  # wartet, falls die vorige noch zusammengefügt wird
+                self._state_changed()
+                folder, info = self._take_recording(pressed)
+                if self._pause_after and not self.closing:
+                    self.pause()
+                # Das Zusammenfügen kann dauern: So lange darf schon die nächste beginnen
+                starting_or_ending.release()
+                starting_or_ending = None
+                self._export_recording(folder, info, reason)
+        except Exception as e:
+            print(f"Aufnahme beenden fehlgeschlagen: {e!r}")
+            winsound.MessageBeep(winsound.MB_ICONHAND)
+            self.notify("Aufnahme beenden fehlgeschlagen", f"Details in {LOG_FILE}")
+        finally:
+            if starting_or_ending:
+                starting_or_ending.release()
+            self._state_changed()
+
+    def _take_recording(self, end):
+        """Die laufende Aufnahme aus dem Puffer in einen eigenen Ordner übernehmen."""
+        folder = tempfile.mkdtemp(prefix="replay_recording_", dir=os.path.dirname(BUFFER_DIR))
+        try:
+            with self.lock:
+                info = self._collect_recording(end, folder)
+                self.recording = None  # ab hier räumt der Puffer wieder auf
+                try:
+                    os.remove(os.path.join(BUFFER_DIR, RECORDING_FILE))
+                except OSError:
+                    pass
+        except Exception:
+            shutil.rmtree(folder, ignore_errors=True)  # die Aufnahme läuft weiter
+            raise
+        return folder, info
+
+    def _collect_recording(self, end, folder):
+        """Alle Segmente der Aufnahme nach `folder` verlinken, mit Beschreibung."""
+        if self.runs and self.runs[-1].end:  # pausiert oder unterbrochen
+            end = min(end, self.runs[-1].end)
+        self._wait_until_written(end)
+        parts = self._link_parts(
+            self._parts_between(self.runs, self.recording["start"], end), folder)
+        info = dict(self.recording, end=end, runs=[[r.id, r.t0, r.end] for r, _ in parts])
+        write_json(os.path.join(folder, RECORDING_FILE), info)
+        return info
+
+    def _export_recording(self, folder, info, reason=""):
+        """Abschnitte in `folder` zu einer MP4 zusammenfügen. Hat sich unterwegs die Auflösung
+        geändert, werden es mehrere Dateien. `folder` bleibt bei einem Fehler erhalten, beim
+        nächsten Programmstart wird es dann noch einmal versucht."""
+        start, end = info["start"], info["end"] or math.inf
+        runs = [Run(*run, folder) for run in info["runs"]]
+        try:
+            groups = self._split_parts(self._parts_between(runs, start, end))
+            if not groups:
+                shutil.rmtree(folder, ignore_errors=True)
+                print("Die Aufnahme enthält nichts.")
+                winsound.MessageBeep(winsound.MB_ICONHAND)
+                self.notify("Aufnahme nicht gespeichert", "Es wurde nichts aufgenommen.")
+                return
+            stem = os.path.join(OUTPUT_DIR,
+                                f"Aufnahme_{datetime.fromtimestamp(start):%Y-%m-%d_%H-%M-%S}")
+            names, size = [], 0
+            for number, parts in enumerate(groups, 1):
+                out = stem + (f"_Teil{number}" if len(groups) > 1 else "") + ".mp4"
+                self._join(parts, start, end if parts is groups[-1] else math.inf, folder, out,
+                           faststart=False)  # würde die ganze Datei noch einmal umschreiben
+                names.append(os.path.basename(out))
+                size += os.path.getsize(out)
+                if info.get("game"):
+                    update_clip_meta(names[-1], game=info["game"])
+            shutil.rmtree(folder, ignore_errors=True)
+        except Exception as e:
+            known = isinstance(e, RecorderError)
+            print(f"Aufnahme speichern fehlgeschlagen: {e if known else repr(e)}\n"
+                  f"Die Abschnitte liegen noch in {folder}")
+            winsound.MessageBeep(winsound.MB_ICONHAND)
+            self.notify("Aufnahme nicht gespeichert",
+                        (str(e) if known else f"Details in {LOG_FILE}")
+                        + " Beim nächsten Start wird es noch einmal versucht.")
+            return
+        print(f"[{datetime.now():%H:%M:%S}] Aufnahme gespeichert: {', '.join(names)} "
+              f"({size_label(size)})")
+        winsound.MessageBeep(winsound.MB_OK)
+        parts_hint = (f" und {len(names) - 1} weitere (die Auflösung hat sich geändert)"
+                      if len(names) > 1 else "")
+        self.notify("Aufnahme gespeichert",
+                    f"{reason} {names[0]}{parts_hint} ({size_label(size)})".strip())
+
+    def finish_old_recordings(self):
+        """Aufnahmen fertig speichern, bei denen das Programm oder der PC abgestürzt ist."""
+        for folder, info in unfinished_recordings():
+            print(f"Speichere unterbrochene Aufnahme aus {folder} ...")
+            with self._export_lock:
+                self._state_changed()
+                self._export_recording(folder, info, "Nach einem Abbruch gerettet:")
+            self._state_changed()
+
+    # ---------- Replay speichern
     def save(self, pressed=None):
         """Die letzten REPLAY_SECONDS bis zum Tastendruck (`pressed`, Uhrzeit) speichern."""
         pressed = pressed or time.time()
@@ -920,13 +1175,17 @@ class Recorder:
             game = foreground_game()  # welches Spiel war gerade im Vordergrund?
             work = tempfile.mkdtemp(prefix="replay_save_")
             with self.lock:  # wartet, falls die Aufnahme gerade neu startet
-                job = self._collect(pressed, work)
-            if job is None:
+                if self.runs and self.runs[-1].end:  # pausiert oder unterbrochen
+                    pressed = min(pressed, self.runs[-1].end)
+                parts = self._collect(pressed, work)
+            if not parts:
                 print("Noch nichts aufgenommen.")
                 winsound.MessageBeep(winsound.MB_ICONHAND)
                 self.notify("Noch nichts zu speichern", "Es wurde noch nichts aufgenommen.")
                 return
-            out = self._join(work, *job)
+            out = os.path.join(
+                OUTPUT_DIR, f"Replay_{datetime.fromtimestamp(pressed):%Y-%m-%d_%H-%M-%S}.mp4")
+            self._join(parts, pressed - REPLAY_SECONDS, pressed, work, out)
             name, size = os.path.basename(out), size_label(os.path.getsize(out))
             print(f"[{datetime.now():%H:%M:%S}] Gespeichert: {out} ({size})")
             winsound.MessageBeep(winsound.MB_OK)
@@ -945,31 +1204,29 @@ class Recorder:
             self._state_changed()
 
     def _collect(self, pressed, work):
-        """Segmente für den Clip auswählen und nach `work` verlinken. Gibt (Abschnitte, Beginn
-        im ersten Segment, Länge, Endzeit, Format) zurück, None wenn nichts im Puffer ist."""
+        """Segmente für den Clip auswählen und nach `work` verlinken: [(Durchgang, [Nummern])]."""
         if not self.runs:
-            return None
-        if self.runs[-1].end:  # pausiert oder unterbrochen: bis zum Ende der Aufnahme
-            pressed = min(pressed, self.runs[-1].end)
+            return []
         self._wait_until_written(pressed)
-        want_start = pressed - REPLAY_SECONDS
-        parts = self._matching_parts(self._parts_between(want_start, pressed))
-        if not parts:
-            return None
-        if len(parts) > 1:
-            print(f"Clip aus {len(parts)} Abschnitten (Aufnahme war kurz unterbrochen).")
-        first_run, first_indexes = parts[0]
-        offset = max(0.0, want_start - first_run.start_of(first_indexes[0]))
-        # Lücken zwischen Durchgängen (Neustart der Aufnahme) vom Clip abziehen,
-        # damit er trotzdem am Tastendruck endet
-        gaps = sum(max(0.0, b.t0 - max(a.end_of(indexes[-1]), want_start))
-                   for (a, indexes), (b, _) in zip(parts, parts[1:]))
-        duration = max(1.0, REPLAY_SECONDS - gaps)
-        # Zweite Namen für die Abschnitte (Hardlinks): Danach kann die Aufnahme ungestört
-        # weiterlaufen, aufräumen oder neu starten. Kostet anders als Kopien keinen Plattenzugriff.
-        groups = [[self._link(run.path(i), work) for i in indexes] for run, indexes in parts]
-        info = self._run_info(*parts[-1])
-        return groups, offset, duration, pressed, info[0] if info else self.video_fmt
+        groups = self._split_parts(
+            self._parts_between(self.runs, pressed - REPLAY_SECONDS, pressed))
+        if not groups:
+            return []
+        if len(groups[-1]) > 1:
+            print(f"Clip aus {len(groups[-1])} Abschnitten (Aufnahme war kurz unterbrochen).")
+        return self._link_parts(groups[-1], work)
+
+    def _link_parts(self, parts, folder):
+        """Zweite Namen für die Abschnitte (Hardlinks): Danach kann die Aufnahme ungestört
+        weiterlaufen, aufräumen oder neu starten. Kostet anders als Kopien keinen Plattenzugriff."""
+        linked = []
+        for run, indexes in parts:
+            copy = Run(run.id, run.t0, run.end, folder)
+            copy.info = run.info
+            for i in indexes:
+                self._link(run.path(i), folder)
+            linked.append((copy, indexes))
+        return linked
 
     @staticmethod
     def _link(path, folder):
@@ -978,7 +1235,6 @@ class Recorder:
             os.link(path, target)
         except OSError:  # Laufwerk ohne Hardlinks
             shutil.copyfile(path, target)
-        return target
 
     def _wait_until_written(self, pressed):
         """Warten, bis das Segment mit dem Tastendruck fertig geschrieben ist
@@ -992,31 +1248,34 @@ class Recorder:
                and self.proc.poll() is None):
             time.sleep(0.1)
 
-    def _parts_between(self, start, end):
+    @staticmethod
+    def _parts_between(runs, start, end):
         """Segmente im Zeitfenster: [(Durchgang, [Nummern])], zeitlich sortiert. Leere (beim
         Anlegen abgebrochene) Dateien zählen nicht."""
-        found = list_segments()
+        found = list_segments(runs[0].folder) if runs else {}
         parts = [(run, [i for i in found.get(run.id, [])
                         if run.end_of(i) > start and run.start_of(i) <= end
                         and os.path.getsize(run.path(i))])
-                 for run in self.runs]
+                 for run in runs]
         return [(run, indexes) for run, indexes in parts if indexes]
 
-    def _matching_parts(self, parts):
-        """Nur die letzten Durchgänge mit gleichem Codec und gleicher Auflösung (z.B. spielt
-        ein Spiel in einer anderen Auflösung als der Desktop), nur die lassen sich verbinden.
+    def _split_parts(self, parts):
+        """Aufteilen in Gruppen mit gleichem Codec und gleicher Auflösung (z.B. spielt ein Spiel
+        in einer anderen Auflösung als der Desktop), nur die lassen sich verbinden.
         Abschnitte ohne lesbares Bild (gleich nach dem Anlegen abgebrochen) werden übergangen,
         sonst scheitert daran der ganze Clip."""
-        matching = []
-        for run, indexes in reversed(parts):
+        groups = []
+        for run, indexes in parts:
             if len(indexes) == 1:
                 run.info = None  # gemerkt von anderen Abschnitten: diesen einen selbst prüfen
-            if self._run_info(run, indexes) is None:
+            info = self._run_info(run, indexes)
+            if info is None:
                 continue
-            if matching and self._run_info(run, indexes) != self._run_info(*matching[0]):
-                break
-            matching.insert(0, (run, indexes))
-        return matching
+            if groups and groups[-1][-1][0].info == info:
+                groups[-1].append((run, indexes))
+            else:
+                groups.append([(run, indexes)])
+        return groups
 
     def _run_info(self, run, indexes):
         if run.info is None:
@@ -1025,22 +1284,29 @@ class Recorder:
             run.info = m.groups() if m else None  # (noch) nicht lesbar -> nicht merken
         return run.info
 
-    def _join(self, work, groups, offset, duration, end, fmt):
-        """Segmente ohne Neukodieren zu einer MP4 zusammenfügen. Gibt ihren Pfad zurück."""
-        out = os.path.join(OUTPUT_DIR,
-                           f"Replay_{datetime.fromtimestamp(end):%Y-%m-%d_%H-%M-%S}.mp4")
+    def _join(self, parts, start, end, work, out, faststart=True):
+        """Segmente ohne Neukodieren zu einer MP4 zusammenfügen, von `start` bis `end` (Uhrzeit,
+        math.inf = bis zum Schluss)."""
+        first_run, first_indexes = parts[0]
+        begin = first_run.start_of(first_indexes[0])
+        offset = max(0.0, start - begin)
+        # Lücken zwischen Durchgängen (Neustart der Aufnahme) vom Clip abziehen,
+        # damit er trotzdem am Tastendruck endet
+        gaps = sum(max(0.0, b.t0 - max(a.end_of(indexes[-1]), start))
+                   for (a, indexes), (b, _) in zip(parts, parts[1:]))
+        duration = max(1.0, end - max(start, begin) - gaps)
         tmp = out[:-4] + ".tmp.mp4"  # erst fertig umbenennen: nie halbe Clips in der Übersicht
         # Abschnitte eines Durchgangs als ein Strom (concat-Protokoll): Die
         # Original-Zeitstempel bleiben erhalten. Der concat-Demuxer allein setzte jeden
         # Abschnitt neu an und riss dabei an jeder Naht ~40 ms Lücke in den Ton.
         listfile = os.path.join(work, "list.txt")
         with open(listfile, "w", encoding="utf-8") as f:
-            for paths in groups:
-                stream = "|".join(p.replace(os.sep, "/") for p in paths)
+            for run, indexes in parts:
+                stream = "|".join(run.path(i).replace(os.sep, "/") for i in indexes)
                 f.write("file 'concat:" + stream.replace("'", r"'\''") + "'\n")
         # Genau auf einem Keyframe beginnen, damit Bild und Ton zusammen starten
         # (sonst beginnt das Bild am Keyframe davor und der Ton woanders).
-        cut, extra = self.keyframe_cut(groups[0][0], offset)
+        cut, extra = self.keyframe_cut(first_run.path(first_indexes[0]), offset)
         os.makedirs(OUTPUT_DIR, exist_ok=True)
         try:
             r = run_ffmpeg(
@@ -1049,10 +1315,11 @@ class Recorder:
                  "-i", listfile,
                  # Kein -ss bei 0: Der erste Keyframe kann eine leicht negative
                  # Dekodier-Zeit haben und würde sonst verworfen.
-                 *(["-ss", f"{cut:.3f}"] if cut > 0 else []), "-t", f"{duration + extra:.3f}",
+                 *(["-ss", f"{cut:.3f}"] if cut > 0 else []),
+                 *(["-t", f"{duration + extra:.3f}"] if math.isfinite(duration) else []),
                  "-c", "copy", "-bsf:a", "aac_adtstoasc", "-avoid_negative_ts", "make_zero",
-                 *(["-tag:v", "hvc1"] if fmt == "hevc" else []),  # HEVC-Kompatibilität
-                 "-movflags", "+faststart", tmp],
+                 *(["-tag:v", "hvc1"] if first_run.info[0] == "hevc" else []),  # Kompatibilität
+                 *(["-movflags", "+faststart"] if faststart else []), tmp],
                 flags=BELOW_NORMAL, low_io=True)  # das Spiel soll dabei nicht ruckeln
             if r.returncode != 0 or not os.path.exists(tmp):
                 print(r.stderr[-2000:])
@@ -1062,7 +1329,6 @@ class Recorder:
         finally:
             if os.path.exists(tmp):
                 os.remove(tmp)
-        return out
 
     def keyframe_cut(self, first_seg, offset):
         """Schnittpunkt im zusammengefügten Strom: der letzte Keyframe bis `offset` s nach
@@ -1156,12 +1422,15 @@ class TrayApp:
         self.rec = rec
         self.restart_requested = False
         self._capturing = threading.Lock()  # Fenster "Taste drücken" ist offen
-        self._images = {"rec": ICON_REC, "save": make_icon(ORANGE),
+        self._quitting = threading.Lock()
+        self._images = {"rec": ICON_REC, "record": make_icon(RED, recording=True),
+                        "save": make_icon(ORANGE),
                         "wait": make_icon(GRAY), "pause": make_icon(GRAY)}
         self.icon = TrayIcon("ReplayRecorder", ICON_REC, self._title())
         self.indicator = Indicator(MONITOR, SHOW_INDICATOR)
-        self.hotkeys = hotkeys.HotkeyThread(HOTKEY_MODS, HOTKEY, QUIT_HOTKEY,
-                                            on_save=rec.save, on_quit=self.quit)
+        self.hotkeys = hotkeys.HotkeyThread(
+            HOTKEY_MODS, HOTKEY, QUIT_HOTKEY, on_save=rec.save, on_quit=self.quit,
+            record=(RECORD_HOTKEY_MODS, RECORD_HOTKEY), on_record=rec.toggle_recording)
 
     # ---------- Start und Ende
     def run(self):
@@ -1189,6 +1458,7 @@ class TrayApp:
     def _ready(self, icon):
         icon.visible = True
         threading.Thread(target=self._watchdog, daemon=True, name="Überwachung").start()
+        threading.Thread(target=self.rec.finish_old_recordings, daemon=True).start()
         print(f"Aufnahme läuft ({FPS} fps, Monitor {MONITOR}), Speichern mit {hotkey_label()}.")
         if self.rec.driver_hint:  # Grafikkarte da, aber Treiber zu alt -> CPU-Ersatz läuft
             threading.Thread(target=message_box, daemon=True, args=(
@@ -1203,9 +1473,21 @@ class TrayApp:
                         "Replay-Recorder läuft")
 
     def quit(self, *_):
-        self.hotkeys.stop()
-        self.indicator.stop()
-        self.icon.stop()
+        """Beenden. Erst wird alles fertig gespeichert, so lange bleibt das Symbol sichtbar."""
+        if not self._quitting.acquire(blocking=False):
+            return  # läuft schon
+
+        def finish():
+            try:
+                self.hotkeys.stop()
+                if self.rec.recording:
+                    self.notify("Aufnahme wird gespeichert",
+                                "Danach beendet sich der Replay-Recorder.")
+                self.rec.shutdown()
+            finally:
+                self.indicator.stop()
+                self.icon.stop()
+        threading.Thread(target=finish, name="Beenden").start()
 
     def restart_app(self, *_):
         self.restart_requested = True
@@ -1219,7 +1501,7 @@ class TrayApp:
             time.sleep(1)
             last, pause = time.time(), time.time() - last
             rec = self.rec
-            if rec.restarting or rec.paused or not self.icon.visible:
+            if rec.restarting or rec.paused or rec.closing or not self.icon.visible:
                 continue
             if pause > 30:  # danach stimmt die Zuordnung von Uhrzeit und Aufnahme nicht mehr
                 reason = "PC war im Ruhezustand oder die Uhr wurde umgestellt"
@@ -1243,6 +1525,11 @@ class TrayApp:
             return "Replay-Recorder: pausiert"
         if state == "wait":
             return "Replay-Recorder: Aufnahme unterbrochen, verbinde neu ..."
+        recording = self.rec.recording
+        if recording:
+            since = datetime.fromtimestamp(recording["start"])
+            hint = f" ({record_label()} = beenden)" if self.hotkeys.record_available else ""
+            return f"Replay-Recorder: Aufnahme seit {since:%H:%M} Uhr{hint}"
         return f"Replay-Recorder: nimmt auf ({hotkey_label()} = speichern)"
 
     def _show_state(self, state):
@@ -1294,7 +1581,7 @@ class TrayApp:
             return
         longer = seconds > REPLAY_SECONDS
         change_setting(REPLAY_SECONDS=seconds)
-        print(f"Aufnahmelänge: {length_label(seconds)}")
+        print(f"Replay-Länge: {length_label(seconds)}")
         text = f"{hotkey_label()} speichert jetzt die letzten {length_label(seconds)}."
         size = self.rec.estimate_bytes(seconds)
         if size:
@@ -1305,7 +1592,7 @@ class TrayApp:
                 text += f" Achtung: Auf dem Laufwerk sind nur noch {size_label(free)} frei."
         elif longer:
             text += " Der Puffer füllt sich ab jetzt bis zur neuen Länge."
-        self.icon.notify(text, "Aufnahmelänge")
+        self.icon.notify(text, "Replay-Länge")
 
     def set_volume(self, label, setting, value):
         change_setting(**{setting: value})
@@ -1382,29 +1669,40 @@ class TrayApp:
         except OSError as e:
             message_box(f"Der Replays-Ordner konnte nicht geöffnet werden:\n{e}")
 
-    def change_hotkey(self):
-        """Neue Speichern-Taste: Fenster zeigen, nächste Taste/Kombination übernehmen."""
+    def change_hotkey(self, setting="HOTKEY"):
+        """Neue Speichern- oder Aufnahme-Taste: Fenster zeigen, nächste Taste/Kombination
+        übernehmen. `setting`: "HOTKEY" oder "RECORD_HOTKEY"."""
         if not self._capturing.acquire(blocking=False):
             return  # Fenster ist schon offen
+        record = setting == "RECORD_HOTKEY"
+        what, other_name = (("Aufnahme-Taste", "Speichern-Taste") if record
+                            else ("Speichern-Taste", "Aufnahme-Taste"))
         try:
-            current = (HOTKEY_MODS, HOTKEY)
+            def get(name):
+                return globals()[name + "_MODS"], globals()[name]
+            current, other = get(setting), get("HOTKEY" if record else "RECORD_HOTKEY")
             result = hotkeys.KeyCapture(
-                lambda mods, key: hotkeys.problem(mods, key, current, QUIT_HOTKEY)).run()
-            if not result or result == (hotkeys.sort_mods(HOTKEY_MODS), HOTKEY.upper()):
+                lambda mods, key: hotkeys.problem(mods, key, current, QUIT_HOTKEY,
+                                                  taken=(*other, other_name)),
+                f"{what} festlegen").run()
+            active = not record or self.hotkeys.record_available
+            if not result or active and result == (hotkeys.sort_mods(current[0]),
+                                                   current[1].upper()):
                 return
             mods, key = result
-            old = hotkey_label()
-            if not self.hotkeys.rebind(mods, key):
+            if not self.hotkeys.rebind(mods, key, record):
                 message_box(f"{hotkeys.label(mods, key)} konnte nicht belegt werden. "
-                            f"Es bleibt bei {old}.", "Speichern-Taste")
+                            "Es bleibt bei der bisherigen Einstellung.", what)
                 return
-            change_setting(HOTKEY=key, HOTKEY_MODS=mods)
-            print(f"Speichern-Taste: {hotkey_label()} (vorher {old})")
+            change_setting(**{setting: key, setting + "_MODS": mods})
+            print(f"{what}: {hotkeys.label(mods, key)}")
             self.icon.title = self._title()
-            self.icon.notify(f"{hotkey_label()} speichert jetzt die letzten "
-                             f"{length_label(REPLAY_SECONDS)}.", "Speichern-Taste geändert")
+            self.icon.notify(
+                f"{record_label()} startet und beendet jetzt eine Aufnahme." if record else
+                f"{hotkey_label()} speichert jetzt die letzten {length_label(REPLAY_SECONDS)}.",
+                f"{what} geändert")
         except Exception as e:
-            print(f"Speichern-Taste ändern fehlgeschlagen: {e!r}")
+            print(f"{what} ändern fehlgeschlagen: {e!r}")
         finally:
             self._capturing.release()
 
@@ -1439,6 +1737,21 @@ class TrayApp:
             pystray.Menu.SEPARATOR,
             pystray.MenuItem("Einmessen ...", in_background(self.calibrate_gate)))
 
+    def _record_text(self, _=None):
+        recording = self.rec.recording
+        text = (f"Aufnahme beenden (läuft {duration_label(time.time() - recording['start'])})"
+                if recording else "Aufnahme starten")
+        return text + (f" ({record_label()})" if self.hotkeys.record_available else "")
+
+    def _record_key_text(self):
+        if not RECORD_HOTKEY:
+            return "keine"
+        return record_label() + ("" if self.hotkeys.record_available else ", schon belegt")
+
+    def _pause_text(self, _=None):
+        what = "Aufnahme" if self.rec.recording else "Replay-Puffer"
+        return f"{what} {'fortsetzen' if self.rec.paused else 'pausieren'}"
+
     def _menu(self):
         item, line = pystray.MenuItem, pystray.Menu.SEPARATOR
         # eigene Länge aus settings.json mit anbieten
@@ -1448,8 +1761,9 @@ class TrayApp:
         return pystray.Menu(
             item(lambda _: f"Letzte {length_label(REPLAY_SECONDS)} speichern ({hotkey_label()})",
                  in_background(self.rec.save), default=True),  # auch per Linksklick aufs Symbol
-            item(lambda _: "Aufnahme fortsetzen" if self.rec.paused else "Aufnahme pausieren",
-                 in_background(self.toggle_pause)),
+            item(self._record_text, in_background(self.rec.toggle_recording)),
+            item(self._pause_text, in_background(self.toggle_pause)),
+            line,
             item("Letzten Clip bearbeiten ...", in_background(self.edit_latest), visible=EDITOR),
             item("Clips ansehen und hochladen ...", in_background(self.open_editor),
                  visible=EDITOR),
@@ -1461,14 +1775,15 @@ class TrayApp:
             item("Systemsound-Lautstärke", self._volume_menu("Systemsound", "SYSTEM_VOLUME"),
                  visible=RECORD_AUDIO),
             line,
-            item(lambda _: f"Aufnahmelänge ({length_label(REPLAY_SECONDS)})",
+            item(lambda _: f"Replay-Länge ({length_label(REPLAY_SECONDS)})",
                  pystray.Menu(*self._choices(lengths, "REPLAY_SECONDS",
                                              lambda value, _: self.set_length(value)))),
-            item("Videoqualität", pystray.Menu(*self._choices(
+            # gesperrt, solange eine Aufnahme läuft: Sie würde sonst in zwei Dateien zerfallen
+            item("Videoqualität", enabled=lambda _: not self.rec.recording, action=pystray.Menu(*self._choices(
                 QUALITY_STEPS, "QUALITY_CQ",
                 lambda value, text: self.change_video("QUALITY_CQ", value,
                                                       f"Videoqualität: {text}")))),
-            item("Videoformat", pystray.Menu(*self._choices(
+            item("Videoformat", enabled=lambda _: not self.rec.recording, action=pystray.Menu(*self._choices(
                 CODEC_STEPS, "CODEC",
                 lambda value, text: self.change_video("CODEC", value, f"Videoformat: {text}")))),
             item(lambda _: "Encoder: " + (ENCODERS[self.rec.backend][0] if self.rec.backend
@@ -1476,6 +1791,8 @@ class TrayApp:
             line,
             item(lambda _: f"Speichern-Taste ändern ({hotkey_label()}) ...",
                  in_background(self.change_hotkey)),
+            item(lambda _: f"Aufnahme-Taste ändern ({self._record_key_text()}) ...",
+                 in_background(lambda: self.change_hotkey("RECORD_HOTKEY"))),
             item("Aufnahme-Symbol (im Vollbild nur kurz)", self.toggle_indicator,
                  checked=lambda _: SHOW_INDICATOR, enabled=lambda _: not self.indicator.error),
             item("Einstellungen bearbeiten", self.edit_settings),

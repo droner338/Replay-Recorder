@@ -100,9 +100,10 @@ def is_free(mods, key) -> bool:
     return True
 
 
-def problem(mods, key, current, quit_key, check_free=True):
+def problem(mods, key, current, quit_key, check_free=True, taken=None):
     """Warum diese Kombination nicht geht (Text), oder None, wenn sie passt.
-    `current`: die eingestellte Speichern-Taste als (Zusatztasten, Taste)."""
+    `current`: die bisherige Taste als (Zusatztasten, Taste), `taken`: eine andere Taste des
+    Programms als (Zusatztasten, Taste, Name)."""
     if (sort_mods(mods), key.upper()) == (sort_mods(current[0]), current[1].upper()):
         return None  # ist schon eingestellt
     if is_typing_key(mods, key):
@@ -110,6 +111,8 @@ def problem(mods, key, current, quit_key, check_free=True):
                 "sonst kann man sie nirgends mehr tippen.")
     if sort_mods(mods) == ["CTRL", "ALT"] and key.upper() == quit_key.upper():
         return f"{label(mods, key)} beendet schon den Replay-Recorder."
+    if taken and (sort_mods(mods), key.upper()) == (sort_mods(taken[0]), taken[1].upper()):
+        return f"{label(mods, key)} ist schon die {taken[2]}."
     if check_free and not is_free(mods, key):
         return (f"{label(mods, key)} ist schon von Windows oder einem anderen "
                 "Programm belegt.")
@@ -121,20 +124,24 @@ def problem(mods, key, current, quit_key, check_free=True):
 class HotkeyThread(threading.Thread):
     """Globale Tasten (funktionieren auch im Spiel) über RegisterHotKey."""
 
-    ID_SAVE, ID_QUIT = 1, 2
+    ID_SAVE, ID_QUIT, ID_RECORD = 1, 2, 3
     WM_REBIND = winapi.WM_APP + 1
 
-    def __init__(self, mods, key, quit_key, on_save, on_quit):
+    def __init__(self, mods, key, quit_key, on_save, on_quit, record=None, on_record=None):
         super().__init__(daemon=True, name="Tasten")
-        self.save_key = (list(mods), key)
+        self.keys = {self.ID_SAVE: (list(mods), key)}
+        if record and record[1]:        # Aufnahme starten/beenden, darf fehlen
+            self.keys[self.ID_RECORD] = record
         self.quit_key = quit_key
+        self.on_record = on_record      # bekommt ebenfalls den Zeitpunkt
+        self.record_available = False   # Aufnahme-Taste konnte belegt werden
         self.on_save = on_save          # bekommt den Zeitpunkt des Tastendrucks
         self.on_quit = on_quit
         self.tid = None
         self.ready = threading.Event()
         self.error = None               # Speichern-Taste ist schon belegt
         self.quit_available = False     # Strg+Alt+Beenden-Taste konnte belegt werden
-        self._request = None            # (Zusatztasten, Taste) für rebind()
+        self._request = None            # (Nummer, (Zusatztasten, Taste)) für rebind()
         self._answer = threading.Event()
         self._ok = False
 
@@ -143,20 +150,24 @@ class HotkeyThread(threading.Thread):
         return bool(user32.RegisterHotKey(None, hotkey_id, mod_flags(mods) | MOD_NOREPEAT,
                                           vk_code(key)))
 
-    def rebind(self, mods, key):
-        """Speichern-Taste wechseln (aus einem anderen Thread). True, wenn es geklappt hat."""
-        self._request = (list(mods), key)
+    def rebind(self, mods, key, record=False):
+        """Speichern- oder Aufnahme-Taste wechseln (aus einem anderen Thread). True, wenn es
+        geklappt hat."""
+        self._request = (self.ID_RECORD if record else self.ID_SAVE, (list(mods), key))
         self._answer.clear()
         user32.PostThreadMessageW(self.tid, self.WM_REBIND, 0, 0)
         return self._answer.wait(5) and self._ok
 
     def _do_rebind(self):
-        user32.UnregisterHotKey(None, self.ID_SAVE)
-        self._ok = self._register(self.ID_SAVE, *self._request)
+        hotkey_id, new = self._request
+        user32.UnregisterHotKey(None, hotkey_id)
+        self._ok = self._register(hotkey_id, *new)
         if self._ok:
-            self.save_key = self._request
-        else:  # alte Taste wieder belegen
-            self._register(self.ID_SAVE, *self.save_key)
+            self.keys[hotkey_id] = new
+            if hotkey_id == self.ID_RECORD:
+                self.record_available = True
+        elif hotkey_id in self.keys:  # alte Taste wieder belegen
+            self._register(hotkey_id, *self.keys[hotkey_id])
         self._answer.set()
 
     def run(self):
@@ -164,14 +175,21 @@ class HotkeyThread(threading.Thread):
         try:
             # legt die Nachrichtenschlange an, damit ein frühes stop() nicht verloren geht
             user32.PeekMessageW(ctypes.byref(wt.MSG()), None, 0, 0, 0)
-            if not self._register(self.ID_SAVE, *self.save_key):
-                self.error = (f"Die Taste {label(*self.save_key)} ist schon belegt.\n"
+            save_key = self.keys[self.ID_SAVE]
+            if not self._register(self.ID_SAVE, *save_key):
+                self.error = (f"Die Taste {label(*save_key)} ist schon belegt.\n"
                               "Läuft der Replay-Recorder vielleicht schon (Symbol im Tray)?")
                 return
             self.quit_available = self._register(self.ID_QUIT, ["CTRL", "ALT"], self.quit_key)
             if not self.quit_available:
                 print(f"{label(['CTRL', 'ALT'], self.quit_key)} (Beenden) ist schon belegt, "
                       "Beenden geht nur über das Tray-Menü.")
+            if self.ID_RECORD in self.keys:
+                record_key = self.keys[self.ID_RECORD]
+                self.record_available = self._register(self.ID_RECORD, *record_key)
+                if not self.record_available:
+                    print(f"{label(*record_key)} (Aufnahme) ist schon belegt, Aufnahmen lassen "
+                          "sich nur über das Tray-Menü starten.")
         except ValueError as e:
             self.error = str(e)
             return
@@ -180,13 +198,14 @@ class HotkeyThread(threading.Thread):
         for msg in winapi.messages():
             if msg.message == self.WM_REBIND:
                 self._do_rebind()
-            elif msg.message == winapi.WM_HOTKEY and msg.wParam == self.ID_SAVE:
-                threading.Thread(target=self.on_save, args=(time.time(),), daemon=True,
+            elif msg.message == winapi.WM_HOTKEY and msg.wParam in (self.ID_SAVE, self.ID_RECORD):
+                action = self.on_save if msg.wParam == self.ID_SAVE else self.on_record
+                threading.Thread(target=action, args=(time.time(),), daemon=True,
                                  name="Speichern").start()
             elif msg.message == winapi.WM_HOTKEY and msg.wParam == self.ID_QUIT:
                 self.on_quit()
-        user32.UnregisterHotKey(None, self.ID_SAVE)
-        user32.UnregisterHotKey(None, self.ID_QUIT)
+        for hotkey_id in (self.ID_SAVE, self.ID_QUIT, self.ID_RECORD):
+            user32.UnregisterHotKey(None, hotkey_id)
 
     def stop(self):
         if self.tid:
@@ -197,7 +216,7 @@ class HotkeyThread(threading.Thread):
 
 class KeyCapture:
     """Kleines Fenster "Taste drücken ...": Die nächste Taste oder Kombination wird die
-    neue Speichern-Taste. Solange das Fenster offen ist, fängt ein Tastatur-Hook alle Tasten
+    neue Taste. Solange das Fenster offen ist, fängt ein Tastatur-Hook alle Tasten
     ab (auch Druck oder Alt, die sonst Screenshot bzw. Menüs auslösen würden). Der Hook ist
     nur in diesen Sekunden aktiv."""
 
@@ -208,7 +227,8 @@ class KeyCapture:
     WHITE, GRAY = (255, 255, 255, 255), (170, 170, 170, 255)
     GREEN, RED = (120, 220, 120, 255), (255, 140, 120, 255)
 
-    def __init__(self, check):
+    def __init__(self, check, title="Speichern-Taste festlegen"):
+        self.title = title
         self.check = check       # (Zusatztasten, Taste) -> Problem als Text oder None
         self.held = set()        # gedrückte Zusatztasten (Namen)
         self.swallowed = set()   # Tastencodes, deren Drücken abgefangen wurde
@@ -267,7 +287,7 @@ class KeyCapture:
                             fill=(32, 32, 32, 245), outline=(90, 90, 90, 255),
                             width=max(1, round(1.5 * k)))
         d.ellipse((20 * k, 22 * k, 34 * k, 36 * k), fill=(220, 30, 30, 255))
-        d.text((44 * k, 16 * k), "Speichern-Taste festlegen", font=font(17, True),
+        d.text((44 * k, 16 * k), self.title, font=font(17, True),
                fill=(240, 240, 240, 255))
 
         main, main_color = "Taste drücken …", self.WHITE

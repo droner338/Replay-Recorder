@@ -5,12 +5,13 @@ Nimmt im Hintergrund ständig Bildschirm, Systemsound und Mikrofon auf und speic
 ## Funktionen
 
 - **Druck-Taste** speichert die letzten 3 Minuten (Taste und Länge 1–15 Minuten im Tray-Menü einstellbar)
+- **Normale Aufnahme:** **Strg+Umschalt+Druck** startet eine Aufnahme, die läuft, bis du sie mit derselben Taste beendest. Replays lassen sich währenddessen weiterhin speichern
 - **Kleines Aufnahme-Symbol** unten rechts im Bild zeigt, dass aufgenommen wird. Im Video ist es nicht zu sehen (ab Windows 10 Version 2004, im Tray-Menü abschaltbar). Über Spielen im Vollbild erscheint es nur kurz (3 Sekunden beim Wechsel ins Spiel und beim Speichern), weil Windows ein Spiel ausbremst, solange ein Fenster darüberliegt
 - Aufnahme über den Video-Encoder der Grafikkarte (**NVIDIA NVENC, AMD AMF, Intel Quick Sync**), kostet im Spiel kaum Leistung. Die passende Grafikkarte wird automatisch erkannt.
 - **Systemsound + Mikrofon** in einer Tonspur, Lautstärke getrennt einstellbar
 - **Noise Gate** fürs Mikro, damit Atmen und Hintergrundgeräusche nicht dauerhaft zu hören sind, mit Einmess-Assistent
 - **Videoqualität** (CQ 18–27) und **Format** (H.264 oder HEVC) im Tray-Menü
-- **Pause:** Die Aufnahme lässt sich im Tray-Menü anhalten und fortsetzen. Der Encoder der Grafikkarte ist dann frei, und was schon im Puffer ist, lässt sich weiterhin speichern
+- **Pause:** Der Replay-Puffer lässt sich im Tray-Menü anhalten und fortsetzen. Der Encoder der Grafikkarte ist dann frei, und was schon im Puffer ist, lässt sich weiterhin speichern
 - **Autostart** mit Windows, an- und abschaltbar
 - Ton und Benachrichtigung nach jedem gespeicherten Clip (über Spielen im Vollbild nur der Ton, damit das Spiel nicht ausgebremst wird)
 - **Nur in der Plus-Variante:** Clip-Editor zum Zuschneiden und Hochladen auf YouTube (siehe unten)
@@ -47,16 +48,28 @@ Deinstallieren geht über *Einstellungen → Apps → Installierte Apps → Repl
 | Aktion | So geht's |
 |---|---|
 | Letzte 3 Minuten speichern | **Druck**-Taste (oder Linksklick aufs Tray-Symbol) |
+| Aufnahme starten und beenden | **Strg+Umschalt+Druck** oder Tray-Menü → *Aufnahme starten* / *Aufnahme beenden* |
 | Andere Speichern-Taste | Tray-Menü → *Speichern-Taste ändern ...*, dann die gewünschte Taste oder Kombination drücken (z. B. **F9** oder **Alt+F10**). Gilt sofort, ohne Neustart. Esc bricht ab. |
+| Andere Aufnahme-Taste | Tray-Menü → *Aufnahme-Taste ändern ...* |
 | Clips ansehen | Tray-Menü → *Replays-Ordner öffnen* (Standard: `Videos\Replays`) |
-| Aufnahme anhalten | Tray-Menü → *Aufnahme pausieren*, später *Aufnahme fortsetzen* |
+| Puffer anhalten | Tray-Menü → *Replay-Puffer pausieren*, später *Replay-Puffer fortsetzen* |
 | Beenden | Tray-Menü → *Beenden* oder **Strg+Alt+F10** |
 | Clip zuschneiden (Plus) | Tray-Menü → *Letzten Clip bearbeiten ...* |
 | Alle Clips ansehen (Plus) | Tray-Menü → *Clips ansehen und hochladen ...* |
 
-Das Tray-Symbol ist **rot**, während aufgenommen wird, **orange**, während ein Clip gespeichert wird, und **grau**, wenn gerade nicht aufgenommen wird (pausiert oder z. B. bei gesperrtem Bildschirm). Beim Speichern wartet das Programm bis zu 10 Sekunden, bis die letzten Sekunden fertig geschrieben sind. Dafür endet der Clip genau beim Tastendruck.
+Das Tray-Symbol hat einen **roten Punkt**, während der Puffer läuft. Es ist **ganz rot mit weißem Punkt**, während eine normale Aufnahme läuft, **orange**, während ein Clip gespeichert wird, und **grau**, wenn gerade nicht aufgenommen wird (pausiert oder z. B. bei gesperrtem Bildschirm). Beim Speichern wartet das Programm bis zu 10 Sekunden, bis die letzten Sekunden fertig geschrieben sind. Dafür endet der Clip genau beim Tastendruck.
 
 Wird ein Mikrofon oder Kopfhörer abgezogen oder das Standardgerät in Windows gewechselt, verbindet sich der Ton von selbst neu. Ein Neustart ist dafür nicht nötig.
+
+### Normale Aufnahme
+
+Die Aufnahme nutzt denselben Datenstrom wie der Replay-Puffer, sie kostet im Spiel also keine zusätzliche Leistung. Gespeichert wird sie als `Aufnahme_<Datum>_<Uhrzeit>.mp4` im Replays-Ordner.
+
+- **Pausieren:** Solange eine Aufnahme läuft, heißt der Menüpunkt *Aufnahme pausieren*. Die Pause fehlt dann im Video.
+- **Speicherplatz:** Bis zum Beenden liegt die Aufnahme im Temp-Ordner, beim Speichern braucht sie kurz doppelt so viel Platz. Wird es eng (weniger als 2 GB Reserve), endet sie von selbst und wird gespeichert.
+- **Absturz:** Stürzt der PC ab oder geht er aus, wird die Aufnahme beim nächsten Start des Programms fertig gespeichert.
+- **Beenden oder neu starten:** Eine laufende Aufnahme wird vorher gespeichert.
+- **Andere Auflösung:** Ändert sich die Auflösung des Bildschirms mittendrin, entstehen mehrere Dateien (`_Teil1`, `_Teil2` ...).
 
 ## Clip-Editor (Plus)
 
@@ -79,8 +92,9 @@ Speicherort: `%APPDATA%\Replay-Recorder\settings.json` (dort liegt auch `recorde
 
 | Einstellung | Standard | Bedeutung |
 |---|---|---|
-| `replay_seconds` | `180` | Länge der gespeicherten Clips in Sekunden (60–900), auch im Tray-Menü unter *Aufnahmelänge* |
+| `replay_seconds` | `180` | Länge der gespeicherten Clips in Sekunden (60–900), auch im Tray-Menü unter *Replay-Länge* |
 | `hotkey` / `hotkey_mods` | `PRINT` / `[]` | Taste zum Speichern, z.B. `F8` mit `["ALT"]`. Einfacher über das Tray-Menü (*Speichern-Taste ändern*). |
+| `record_hotkey` / `record_hotkey_mods` | `PRINT` / `["CTRL", "SHIFT"]` | Taste, die eine normale Aufnahme startet und beendet, `""` = keine |
 | `fps` | `60` | Bilder pro Sekunde |
 | `monitor` | `0` | 0 = Hauptmonitor |
 | `show_indicator` | `true` | Aufnahme-Symbol unten rechts im Bild (nicht im Video) |
