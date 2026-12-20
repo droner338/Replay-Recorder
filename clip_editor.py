@@ -322,7 +322,7 @@ class Editor:
     def _video_args(self, backend, fmt, cq):
         """Encoder-Optionen wie bei der Aufnahme, aber für Bilder aus einer Datei
         (liegen im Arbeitsspeicher statt im Grafikspeicher)."""
-        _, args = self.rr.video_args(backend, fmt, cq)
+        _, args = self.rr.video_args(backend, fmt, cq, live=False)
         vf = "format=nv12" if backend == "intel" else "format=yuv420p"
         return vf, args
 

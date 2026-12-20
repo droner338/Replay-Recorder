@@ -33,7 +33,7 @@ import soundcard as sc
 from PIL import Image, ImageDraw
 
 APP_NAME = "Replay-Recorder"
-APP_VERSION = "1.3.0"
+APP_VERSION = "1.3.1"
 
 # ============ STANDARD-EINSTELLUNGEN (werden von settings.json überschrieben) ============
 REPLAY_SECONDS = 180          # wie viele Sekunden gespeichert werden
@@ -122,14 +122,18 @@ ENCODER_ORDER = ["nvidia", "amd", "nvidia_copy", "amd_copy", "intel", "cpu"]
 COPY_FILTER = "hwdownload,format=bgra,format=nv12"
 
 
-def video_args(backend, fmt, cq):
+def video_args(backend, fmt, cq, live=True):
     """ffmpeg-Argumente für einen Encoder: (Videofilter oder None, Encoder-Optionen).
     ddagrab liefert Bilder im Grafikspeicher (D3D11). NVENC und AMF nehmen die direkt,
-    Intel/CPU brauchen eine Kopie in den Arbeitsspeicher (hwdownload)."""
+    Intel/CPU brauchen eine Kopie in den Arbeitsspeicher (hwdownload).
+    live: laufende Aufnahme (wenig Last), sonst Export im Clip-Editor (kleinere Datei)."""
     enc = ENCODERS[backend][1][fmt]
     vf = COPY_FILTER if backend.endswith("_copy") else None
     if backend in ("nvidia", "nvidia_copy"):
-        return vf, ["-c:v", enc, "-preset", "p4", "-tune", "hq", "-rc", "vbr",
+        # p1 statt p4: braucht weniger als halb so viel Encoder-Leistung (gemessen 10 statt
+        # 23 % bei 1440p60), bei fast gleicher Qualität (VMAF meist < 0,5 Punkte Unterschied).
+        # Dafür werden die Dateien je nach Spiel bis zu 30 % größer.
+        return vf, ["-c:v", enc, "-preset", "p1" if live else "p4", "-tune", "hq", "-rc", "vbr",
                     "-cq", str(cq), "-b:v", "0"]
     if backend in ("amd", "amd_copy"):
         args = ["-c:v", enc, "-quality", "balanced", "-rc", "cqp",
