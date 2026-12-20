@@ -11,11 +11,12 @@ dist/
 settings.json
 settings.json.kaputt.bak
 recorder.log
+recorder.old.log
 *.lnk
 
 # Clip-Editor (Plus-Variante)
 clips.json
-clips.json.tmp
+*.json.*.tmp
 editor.json
 editor_cache/
 editor_browser/
