@@ -6,6 +6,8 @@ const $ = (id) => document.getElementById(id);
 const V = $("video");
 const MIN_LEN = 0.5; // kürzeste Auswahl in Sekunden
 let S = null; // Zustand des geöffneten Clips
+let clips = []; // Clips in der Übersicht
+let folderStamp = null; // ändert sich, wenn im Replays-Ordner etwas dazukommt oder verschwindet
 
 // ---------------------------------------------------------------- Helfer
 async function api(path, body) {
@@ -41,11 +43,20 @@ function toast(text, ms = 4000) {
   clearTimeout(toast.timer);
   toast.timer = setTimeout(() => (t.hidden = true), ms);
 }
-function modal(html) {
+// Dialog zeigen. onEscape: was Esc tut (Standard: schließen)
+function modal(html, onEscape = closeModal) {
   $("modalBox").innerHTML = html;
   $("modal").hidden = false;
+  modal.onEscape = onEscape;
+  $("modalBox").querySelector("input, button.primary, button")?.focus();
 }
 function closeModal() { $("modal").hidden = true; }
+document.addEventListener("keydown", (ev) => {
+  if (ev.key !== "Escape" || $("modal").hidden) return;
+  ev.preventDefault();
+  ev.stopImmediatePropagation(); // sonst verlässt dasselbe Esc auch noch den Editor
+  modal.onEscape();
+});
 
 async function waitJob(id, onProgress) {
   for (;;) {
@@ -79,50 +90,86 @@ setInterval(async () => {
     const p = await api("/api/pending");
     if (p.clip) go("edit=" + encodeURIComponent(p.clip));
     else if (p.show === "clips") go("");
+    else if (folderStamp !== null && p.stamp !== folderStamp && !$("viewClips").hidden
+             && $("modal").hidden) loadClips(); // neuer Clip gespeichert
   } catch { /* Programm wird gerade beendet */ }
 }, 1500);
 
 // ---------------------------------------------------------------- Clip-Übersicht
-async function showClips() {
+function showClips() {
   leaveEditor();
   $("viewEdit").hidden = true;
   $("viewClips").hidden = false;
   document.title = "Replay-Recorder – Clips";
+  return loadClips();
+}
+
+async function loadClips() {
   let data;
   try { data = await api("/api/clips"); } catch (e) { toast(e.message); return; }
-  const grid = $("clipGrid");
-  grid.innerHTML = "";
-  $("noClips").hidden = data.clips.length > 0;
-  const total = data.clips.reduce((sum, c) => sum + c.size, 0);
-  $("clipStats").textContent = data.clips.length
-    ? `${data.clips.length} ${data.clips.length === 1 ? "Clip" : "Clips"} · ${fmtSize(total)}` : "";
-  for (const c of data.clips) {
-    const card = document.createElement("div");
-    card.className = "card";
-    card.innerHTML = `
-      <div class="thumb">
-        <img loading="lazy" alt="" src="${withToken("/thumb/" + encodeURIComponent(c.name))}">
-        ${c.edited ? '<span class="tag">geschnitten</span>' : ""}
-        <span class="dur">${fmt(c.duration, 0)}</span>
-      </div>
-      <div class="info">
-        <div class="game" title="${esc(c.name)}">${esc(c.game || "Replay")}</div>
-        <div class="muted">${esc(c.when)} · ${fmtSize(c.size)}</div>
-      </div>
-      <div class="cardActions">
-        <button data-a="edit" class="primary">Bearbeiten</button>
-        <button data-a="reveal" class="ghost" title="Im Ordner zeigen">Ordner</button>
-        <div class="spacer"></div>
-        <button data-a="trash" class="ghost danger" title="In den Papierkorb verschieben">Löschen</button>
-      </div>`;
-    card.addEventListener("click", (ev) => {
-      const action = ev.target.closest("button")?.dataset.a || "edit";
-      if (action === "edit") go("edit=" + encodeURIComponent(c.name));
-      else if (action === "reveal") api("/api/reveal", { clip: c.name }).catch((e) => toast(e.message));
-      else if (action === "trash") confirmTrash(c);
-    });
-    grid.appendChild(card);
-  }
+  clips = data.clips;
+  folderStamp = data.stamp;
+  $("noClips").hidden = clips.length > 0;
+  const games = [...new Set(clips.map((c) => c.game || "Replay"))].sort((a, b) => a.localeCompare(b));
+  const filter = $("gameFilter");
+  const selected = games.includes(filter.value) ? filter.value : "";
+  filter.innerHTML = `<option value="">Alle Spiele</option>`
+    + games.map((g) => `<option value="${esc(g)}">${esc(g)}</option>`).join("");
+  filter.value = selected;
+  $("clipTools").hidden = clips.length < 2;
+  filter.hidden = games.length < 2;
+  renderClips();
+}
+
+const SORT = {
+  new: (a, b) => b.mtime - a.mtime,
+  old: (a, b) => a.mtime - b.mtime,
+  size: (a, b) => b.size - a.size,
+};
+$("gameFilter").onchange = renderClips;
+$("sort").onchange = () => { localStorage.setItem("clipSort", $("sort").value); renderClips(); };
+$("sort").value = localStorage.getItem("clipSort") in SORT ? localStorage.getItem("clipSort") : "new";
+
+function renderClips() {
+  const game = $("gameFilter").value;
+  const shown = clips.filter((c) => !game || (c.game || "Replay") === game)
+    .sort(SORT[$("sort").value]);
+  const total = shown.reduce((sum, c) => sum + c.size, 0);
+  $("clipStats").textContent = shown.length
+    ? `${shown.length} ${shown.length === 1 ? "Clip" : "Clips"} · ${fmtSize(total)}` : "";
+  $("clipGrid").replaceChildren(...shown.map(clipCard));
+}
+
+function clipCard(c) {
+  const card = document.createElement("div");
+  card.className = "card";
+  card.tabIndex = 0;
+  card.innerHTML = `
+    <div class="thumb">
+      <img loading="lazy" alt="" src="${withToken("/thumb/" + encodeURIComponent(c.name), "&v=" + c.version)}">
+      ${c.edited ? '<span class="tag">geschnitten</span>' : ""}
+      <span class="dur">${fmt(c.duration, 0)}</span>
+    </div>
+    <div class="info">
+      <div class="game" title="${esc(c.name)}">${esc(c.game || "Replay")}</div>
+      <div class="muted">${esc(c.when)} · ${fmtSize(c.size)}</div>
+    </div>
+    <div class="cardActions">
+      <button data-a="edit" class="primary">Bearbeiten</button>
+      <button data-a="reveal" class="ghost" title="Im Ordner zeigen">Ordner</button>
+      <div class="spacer"></div>
+      <button data-a="trash" class="ghost danger" title="In den Papierkorb verschieben">Löschen</button>
+    </div>`;
+  card.addEventListener("click", (ev) => {
+    const action = ev.target.closest("button")?.dataset.a || "edit";
+    if (action === "edit") go("edit=" + encodeURIComponent(c.name));
+    else if (action === "reveal") api("/api/reveal", { clip: c.name }).catch((e) => toast(e.message));
+    else if (action === "trash") confirmTrash(c);
+  });
+  card.addEventListener("keydown", (ev) => {
+    if (ev.target === card && ev.key === "Enter") go("edit=" + encodeURIComponent(c.name));
+  });
+  return card;
 }
 
 function confirmTrash(c) {
@@ -137,25 +184,28 @@ function confirmTrash(c) {
     try {
       await api("/api/trash", { clip: c.name });
       toast("In den Papierkorb verschoben.");
-      showClips();
+      loadClips();
     } catch (e) { toast(e.message, 6000); }
   };
 }
 
 // ---------------------------------------------------------------- Editor
 async function openEditor(name) {
+  leaveEditor();
   $("viewClips").hidden = true;
   $("viewEdit").hidden = false;
+  const hash = location.hash;
   let info;
   try { info = await api("/api/info?clip=" + encodeURIComponent(name)); }
-  catch (e) { toast(e.message, 6000); go(""); return; }
+  catch (e) { if (location.hash === hash) { toast(e.message, 6000); go(""); } return; }
+  if (location.hash !== hash) return; // inzwischen woanders hingeklickt
   S = { clip: name, info, dur: info.duration, fps: info.fps || 60, start: 0, end: info.duration,
         stopAt: null, proxy: false };
   document.title = "Replay-Recorder – " + (info.game || name);
   $("clipTitle").textContent = info.game || "Replay";
   $("clipMeta").textContent = `${info.when} · ${fmt(info.duration)} · ${info.width}×${info.height}`
     + ` · ${info.codec.toUpperCase()} · ${fmtSize(info.size)}`;
-  $("strip").style.backgroundImage = `url("${withToken("/strip/" + encodeURIComponent(name))}")`;
+  $("strip").style.backgroundImage = `url("${withToken("/strip/" + encodeURIComponent(name), "&v=" + info.version)}")`;
   $("mode").value = localStorage.getItem("cutMode") || "exact";
   $("videoNote").hidden = true;
   V.src = withToken("/media/" + encodeURIComponent(name));
@@ -165,9 +215,10 @@ async function openEditor(name) {
 
 function leaveEditor() {
   if (!V.paused) V.pause();
+  S = null;
   V.removeAttribute("src");
   V.load();
-  S = null;
+  $("strip").style.backgroundImage = "";
 }
 
 // Clip lässt sich hier nicht abspielen (z.B. HEVC) -> H.264-Vorschau erstellen lassen
@@ -182,13 +233,13 @@ async function makeProxy() {
   try {
     const res = await api("/api/proxy", { clip });
     if (res.job) await waitJob(res.job, (p) => {
-      note.textContent = `Vorschau wird erstellt … ${Math.round(p * 100)} %`;
+      if (S && S.clip === clip) note.textContent = `Vorschau wird erstellt … ${Math.round(p * 100)} %`;
     });
     if (!S || S.clip !== clip) return;
     note.hidden = true;
     V.src = withToken("/media/" + encodeURIComponent(clip), "&proxy=1");
     V.load();
-  } catch (e) { note.textContent = "Vorschau fehlgeschlagen: " + e.message; }
+  } catch (e) { if (S && S.clip === clip) note.textContent = "Vorschau fehlgeschlagen: " + e.message; }
 }
 
 function render() {
@@ -216,12 +267,15 @@ function checkStop() {
 ["timeupdate", "play", "pause", "seeked", "loadedmetadata"].forEach((ev) =>
   V.addEventListener(ev, () => { checkStop(); render(); }));
 
-// Flüssige Anzeige (requestAnimationFrame) – timeupdate oben ist der Ersatz, falls das
-// Fenster im Hintergrund ist und keine Animationsbilder bekommt
-(function tick() {
-  if (S && !V.paused) { checkStop(); render(); }
+// Flüssige Anzeige (requestAnimationFrame), nur während das Video läuft – timeupdate oben ist
+// der Ersatz, falls das Fenster im Hintergrund ist und keine Animationsbilder bekommt
+function tick() {
+  if (!S || V.paused) return;
+  checkStop();
+  render();
   requestAnimationFrame(tick);
-})();
+}
+V.addEventListener("play", () => requestAnimationFrame(tick));
 
 // ---- Zeitleiste: klicken = springen, Griffe ziehen = zuschneiden
 const TL = $("timeline");
@@ -264,7 +318,7 @@ $("mode").onchange = () => localStorage.setItem("cutMode", $("mode").value);
 
 document.addEventListener("keydown", (ev) => {
   if (!S || $("viewEdit").hidden || !$("modal").hidden) return;
-  if (ev.target.matches?.("input, select, textarea") || ev.ctrlKey || ev.altKey) return;
+  if (ev.target.matches?.("input, select, textarea") || ev.ctrlKey || ev.altKey || ev.metaKey) return;
   const step = ev.shiftKey ? 1 / S.fps : 1;
   switch (ev.key) {
     case " ": togglePlay(); break;
@@ -272,6 +326,9 @@ document.addEventListener("keydown", (ev) => {
     case "ArrowRight": V.pause(); V.currentTime = Math.min(S.dur, V.currentTime + step); break;
     case "i": case "I": setStart(); break;
     case "o": case "O": setEnd(); break;
+    case "Home": V.currentTime = S.start; break;
+    case "End": V.currentTime = S.end; break;
+    case "Escape": go(""); break;
     default: return;
   }
   ev.preventDefault();
@@ -286,17 +343,27 @@ async function exportSelection() {
     <div class="bar"><div id="mBar"></div></div>
     <div class="row"><span id="mTxt" class="muted">Starte …</span><div class="spacer"></div>
       <button id="mCancel" class="ghost">Abbrechen</button></div>`);
-  let jobId = null;
-  $("mCancel").onclick = () => jobId && api("/api/cancel", { job: jobId });
+  let jobId = null, cancelled = false;
+  const cancel = () => {
+    cancelled = true;
+    if (jobId) api("/api/cancel", { job: jobId }).catch(() => {});
+  };
+  $("mCancel").onclick = modal.onEscape = cancel;
   const res = await api("/api/export", { clip: S.clip, start: S.start, end: S.end, mode: $("mode").value });
   if (!res.job) { closeModal(); return res.result; }
   jobId = res.job;
+  if (cancelled) cancel(); // Abbruch, bevor der Auftrag bekannt war
   const job = await waitJob(jobId, (p) => {
     $("mBar").style.width = `${(p * 100).toFixed(1)}%`;
     $("mTxt").textContent = `${Math.round(p * 100)} %`;
   });
   closeModal();
   return job.result;
+}
+
+function exportFailed(e) {
+  closeModal();
+  toast(e.message === "Abgebrochen." ? e.message : "Fehler: " + e.message, 7000);
 }
 
 $("exportBtn").onclick = async () => {
@@ -310,7 +377,7 @@ $("exportBtn").onclick = async () => {
     $("mReveal").onclick = () => api("/api/reveal", { clip: name }).catch((e) => toast(e.message));
     $("mOpen").onclick = () => { closeModal(); go("edit=" + encodeURIComponent(name)); };
     $("mOk").onclick = closeModal;
-  } catch (e) { closeModal(); toast("Speichern fehlgeschlagen: " + e.message, 7000); }
+  } catch (e) { exportFailed(e); }
 };
 
 $("ytBtn").onclick = () => {
@@ -341,7 +408,7 @@ $("ytBtn").onclick = () => {
           liegt er zusätzlich in der Zwischenablage: <kbd>Strg</kbd>+<kbd>V</kbd>.</p>
         <div class="row"><div class="spacer"></div><button id="mOk" class="primary">OK</button></div>`);
       $("mOk").onclick = closeModal;
-    } catch (e) { closeModal(); toast("Fehler: " + e.message, 7000); }
+    } catch (e) { exportFailed(e); }
   };
 };
 

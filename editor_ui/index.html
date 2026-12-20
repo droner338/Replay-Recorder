@@ -19,6 +19,15 @@
       <div class="toolbar">
         <h1>Clips</h1>
         <span id="clipStats" class="muted"></span>
+        <div class="spacer"></div>
+        <div id="clipTools" class="tools" hidden>
+          <select id="gameFilter" title="Nur Clips dieses Spiels zeigen"></select>
+          <select id="sort" title="Reihenfolge">
+            <option value="new">Neueste zuerst</option>
+            <option value="old">Älteste zuerst</option>
+            <option value="size">Größte zuerst</option>
+          </select>
+        </div>
       </div>
       <div id="clipGrid" class="grid"></div>
       <p id="noClips" class="empty" hidden>Noch keine Clips. Speichere im Spiel einen Replay, dann erscheint er hier.</p>
@@ -71,7 +80,7 @@
         <button id="exportBtn">Als neue Datei speichern</button>
         <button id="ytBtn" class="primary">Auf YouTube hochladen</button>
       </div>
-      <p class="hint muted">Leertaste: Start/Pause · ← →: 1 Sekunde · Umschalt + ← →: 1 Bild · I / O: Anfang / Ende setzen</p>
+      <p class="hint muted">Leertaste: Start/Pause · ← →: 1 Sekunde · Umschalt + ← →: 1 Bild · I / O: Anfang / Ende setzen · Pos1 / Ende: zum Anfang / Ende der Auswahl · Esc: zurück</p>
     </section>
   </main>
 

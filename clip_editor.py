@@ -46,6 +46,13 @@ BELOW_NORMAL = 0x00004000  # Export mit niedriger Priorität: Spiel und Aufnahme
 NO_WINDOW = subprocess.CREATE_NO_WINDOW
 YOUTUBE_UPLOAD_URL = "https://www.youtube.com/upload"
 UPLOAD_FOLDER = "Für YouTube"  # Unterordner im Replays-Ordner
+STRIP_FRAMES = 24  # Bilder in der Zeitleiste
+# Wiederherstellbare Edge-Komponenten im Browser-Profil des Editors (Übersetzung, Einkaufs-
+# hilfe, KI-Modelle ...), die er nicht braucht. Wuchsen auf über 400 MB an.
+BROWSER_JUNK = ("component_crx_cache", "extensions_crx_cache", "ProvenanceData",
+                "Edge Entity Extraction", "Edge Wallet", "Edge Shopping", "Subresource Filter",
+                "EdgeLanguageDetectionModel", "Speech Recognition", "hyphen-data",
+                "ZxcvbnData", "BrowserMetrics")
 
 # In Dateinamen verbotene Zeichen -> ähnlich aussehende erlaubte Zeichen. Bindestriche und
 # Unterstriche macht YouTube beim Übernehmen des Dateinamens zu Leerzeichen, daher auch
@@ -179,8 +186,10 @@ class Editor:
                 self._info = json.load(f)
         except (OSError, ValueError):
             self._info = {}
+        self._info_changed = False
         self._lock = threading.Lock()
         self._gen_locks = {}
+        self._proxy_jobs = {}  # Vorschau-Datei -> laufender Auftrag
         self.jobs = {}
         self.pending = None
         self.last_ping = time.time()
@@ -201,15 +210,16 @@ class Editor:
         st = os.stat(path)
         return f"{os.path.basename(path)}|{st.st_size}|{int(st.st_mtime)}"
 
+    def _digest(self, path):
+        return hashlib.sha1(self._key(path).encode("utf-8")).hexdigest()[:16]
+
     def probe(self, path):
         """Dauer, Auflösung, fps, Codec (zwischengespeichert)."""
         key = self._key(path)
         with self._lock:
             if key in self._info:
                 return self._info[key]
-        r = subprocess.run([self.ffmpeg, "-hide_banner", "-i", path], capture_output=True,
-                           text=True, encoding="utf-8", errors="replace", creationflags=NO_WINDOW)
-        err = r.stderr or ""
+        err = self.rr.run_ffmpeg([self.ffmpeg, "-hide_banner", "-i", path]).stderr
         dur = re.search(r"Duration: (\d+):(\d+):([\d.]+)", err)
         vid = re.search(r"Video: (\w+).*?, (\d{2,5})x(\d{2,5})", err)
         if not dur or not vid:
@@ -220,16 +230,43 @@ class Editor:
                 "fps": float(fps[1]) if fps else 60.0}
         with self._lock:
             self._info[key] = info
+            self._info_changed = True
         return info
 
     def save_info_cache(self):
         with self._lock:
-            data = dict(self._info)
+            if not self._info_changed:
+                return
+            data, self._info_changed = dict(self._info), False
         try:
-            with open(self.info_file, "w", encoding="utf-8") as f:
-                json.dump(data, f)
+            self.rr.write_json(self.info_file, data)
         except OSError:
             pass
+
+    def clean_cache(self):
+        """Zwischengespeichertes zu Clips löschen, die es nicht mehr gibt. Vor allem die
+        Vorschau-Videos wären sonst für immer liegen geblieben. Nur beim Start aufrufen."""
+        digests, infos = set(), {}
+        for path in self.rr.clip_files():
+            try:
+                key = self._key(path)
+                digests.add(self._digest(path))
+            except OSError:
+                continue
+            if key in self._info:
+                infos[key] = self._info[key]
+        if not digests:  # Ordner leer oder gerade nicht erreichbar (z.B. USB-Laufwerk)
+            return
+        self._info_changed = self._info_changed or len(infos) != len(self._info)
+        self._info = infos
+        self.save_info_cache()
+        for path in glob.glob(os.path.join(self.cache, "*_*.*")):
+            m = re.match(r"(?:thumb|strip|proxy)_([0-9a-f]{16})\.(tmp\.)?", os.path.basename(path))
+            if m and (m[1] not in digests or m[2]):
+                try:
+                    os.remove(path)
+                except OSError:
+                    pass
 
     @staticmethod
     def clip_time(name, mtime):
@@ -242,33 +279,39 @@ class Editor:
         return datetime.fromtimestamp(mtime)
 
     def describe(self, path, meta=None):
-        info = self.probe(path)
+        try:
+            info = self.probe(path)
+            st = os.stat(path)
+        except FileNotFoundError:  # wurde gerade gelöscht
+            return None
         if not info:
             return None
         name = os.path.basename(path)
-        st = os.stat(path)
         meta = (self.rr.read_clip_meta() if meta is None else meta).get(name, {})
         game = meta.get("game", "")
         when = self.clip_time(name, st.st_mtime)
         title = f"{game or 'Replay'} – {when:%d.%m.%Y %H:%M}"
         return {"name": name, "size": st.st_size, "mtime": st.st_mtime, "game": game,
                 "when": f"{when:%d.%m.%Y, %H:%M} Uhr", "title": title,
-                "edited": "_geschnitten" in name, **info}
+                "edited": "_geschnitten" in name, "version": self._digest(path), **info}
 
     def list_clips(self):
-        files = [f for f in glob.glob(os.path.join(self.rr.OUTPUT_DIR, "*.mp4"))
-                 if not f.lower().endswith(".tmp.mp4")]
-        files.sort(key=os.path.getmtime, reverse=True)
         meta = self.rr.read_clip_meta()
         with ThreadPoolExecutor(6) as pool:
-            clips = list(pool.map(lambda f: self.describe(f, meta), files))
+            clips = list(pool.map(lambda f: self.describe(f, meta), self.rr.clip_files()))
         self.save_info_cache()
         return [c for c in clips if c]
 
+    def folder_stamp(self):
+        """Ändert sich, sobald im Replays-Ordner eine Datei dazukommt oder verschwindet."""
+        try:
+            return str(os.stat(self.rr.OUTPUT_DIR).st_mtime_ns)
+        except OSError:
+            return ""
+
     # ---------- Vorschaubilder
     def _cached(self, kind, path, ext, make):
-        digest = hashlib.sha1(self._key(path).encode("utf-8")).hexdigest()[:16]
-        out = os.path.join(self.cache, f"{kind}_{digest}.{ext}")
+        out = os.path.join(self.cache, f"{kind}_{self._digest(path)}.{ext}")
         with self._lock:
             lock = self._gen_locks.setdefault(out, threading.Lock())
         with lock:
@@ -279,36 +322,55 @@ class Editor:
         return out
 
     def _ffmpeg(self, args):
-        r = subprocess.run([self.ffmpeg, "-hide_banner", "-loglevel", "error", "-y", *args],
-                           capture_output=True, text=True, encoding="utf-8", errors="replace",
-                           creationflags=NO_WINDOW | BELOW_NORMAL)
+        r = self.rr.run_ffmpeg([self.ffmpeg, "-hide_banner", "-loglevel", "error", "-y", *args],
+                               flags=BELOW_NORMAL)
         if r.returncode != 0 or not os.path.exists(args[-1]):
-            lines = (r.stderr or "ffmpeg-Fehler").strip().splitlines() or ["ffmpeg-Fehler"]
+            lines = r.stderr.strip().splitlines() or ["ffmpeg-Fehler"]
             raise RuntimeError(lines[-1][:300])
 
     def thumb(self, name):
         def make(path, out):
             dur = (self.probe(path) or {}).get("duration", 10)
-            self._ffmpeg(["-ss", f"{dur * 0.3:.2f}", "-i", path, "-frames:v", "1",
-                          "-vf", "scale=480:-2", "-q:v", "4", out])
+            # direkt das Schlüsselbild davor: ein Zehntel der Rechenzeit
+            self._ffmpeg(["-noaccurate_seek", "-skip_frame", "nokey",
+                          "-ss", f"{dur * 0.3:.2f}", "-i", path, "-frames:v", "1",
+                          # sonst verwirft ffmpeg das Bild, wenn danach keins mehr kommt
+                          "-fps_mode", "passthrough", "-vf", "scale=480:-2", "-q:v", "4", out])
         return self._cached("thumb", self.clip_path(name), "jpg", make)
 
     def strip(self, name):
-        """Bildleiste für die Zeitleiste: 24 Bilder nebeneinander (nur Schlüsselbilder
-        dekodieren, damit es auch bei 1440p schnell geht)."""
+        """Bildleiste für die Zeitleiste: mehrere Bilder nebeneinander."""
         def make(path, out):
             dur = max(1.0, (self.probe(path) or {}).get("duration", 10))
-            n = 24
-            # tpad: letztes Bild verlängern, damit die Leiste bis zum Ende gefüllt ist
-            self._ffmpeg(["-skip_frame", "nokey", "-i", path, "-an", "-vf",
-                          f"tpad=stop_mode=clone:stop_duration={dur / n * 2 + 2:.2f},"
-                          f"fps={n}/{dur:.3f},scale=160:-2,tile={n}x1", "-frames:v", "1",
-                          "-q:v", "5", out])
+            try:
+                self._strip_by_seeking(path, dur, out)
+            except RuntimeError:  # z.B. Clip ohne passendes Schlüsselbild
+                self._strip_by_reading(path, dur, out)
         return self._cached("strip", self.clip_path(name), "jpg", make)
 
+    def _strip_by_seeking(self, path, dur, out):
+        """Zu jedem Bild springen. Dauert bei 15 Minuten so kurz wie bei 3."""
+        n = STRIP_FRAMES
+        inputs = []
+        for i in range(n):
+            inputs += ["-noaccurate_seek", "-skip_frame", "nokey", "-threads", "1", "-an",
+                       "-ss", f"{(i + 0.5) * dur / n:.3f}", "-i", path]
+        graph = "".join(f"[{i}:v]trim=end_frame=1,setpts=0,scale=160:-2[v{i}];" for i in range(n))
+        graph += "".join(f"[v{i}]" for i in range(n)) + f"hstack=inputs={n}[out]"
+        self._ffmpeg([*inputs, "-filter_complex", graph, "-map", "[out]", "-frames:v", "1",
+                      "-q:v", "5", out])
+
+    def _strip_by_reading(self, path, dur, out):
+        """Den ganzen Clip lesen, aber nur Schlüsselbilder dekodieren."""
+        n = STRIP_FRAMES
+        # tpad: letztes Bild verlängern, damit die Leiste bis zum Ende gefüllt ist
+        self._ffmpeg(["-skip_frame", "nokey", "-i", path, "-an", "-vf",
+                      f"tpad=stop_mode=clone:stop_duration={dur / n * 2 + 2:.2f},"
+                      f"fps={n}/{dur:.3f},scale=160:-2,tile={n}x1", "-frames:v", "1",
+                      "-q:v", "5", out])
+
     def proxy_path(self, path):
-        digest = hashlib.sha1(self._key(path).encode("utf-8")).hexdigest()[:16]
-        return os.path.join(self.cache, f"proxy_{digest}.mp4")
+        return os.path.join(self.cache, f"proxy_{self._digest(path)}.mp4")
 
     def media(self, name, proxy=False):
         path = self.clip_path(name)
@@ -319,10 +381,11 @@ class Editor:
         return path
 
     # ---------- Kodieren
-    def _video_args(self, backend, fmt, cq):
+    def _video_args(self, backend, fmt, cq, fps=60):
         """Encoder-Optionen wie bei der Aufnahme, aber für Bilder aus einer Datei
         (liegen im Arbeitsspeicher statt im Grafikspeicher)."""
         _, args = self.rr.video_args(backend, fmt, cq)
+        args = [*args, "-g", str(max(1, round(fps * 2)))]  # alle 2 s ein Schlüsselbild
         vf = "format=nv12" if backend == "intel" else "format=yuv420p"
         return vf, args
 
@@ -333,11 +396,10 @@ class Editor:
                 f = "h264" if backend == "cpu" else fmt
                 vf, args = self._video_args(backend, f, 23)
                 try:
-                    r = subprocess.run(
+                    r = self.rr.run_ffmpeg(
                         [self.ffmpeg, "-hide_banner", "-loglevel", "error", "-f", "lavfi",
                          "-i", "color=c=black:s=640x360:r=30", "-frames:v", "5", "-vf", vf,
-                         *args, "-f", "null", "-"],
-                        capture_output=True, timeout=20, creationflags=NO_WINDOW)
+                         *args, "-f", "null", "-"], timeout=20)
                 except subprocess.TimeoutExpired:
                     continue
                 if r.returncode == 0:
@@ -375,7 +437,10 @@ class Editor:
         tmp = out[:-4] + ".tmp.mp4"
         length = end - start
         src_fmt = info["codec"] if info["codec"] in ("h264", "hevc") else "h264"
+        # Beim Neukodieren dekodiert die Grafikkarte, wenn sie kann (sonst die CPU): gemessen
+        # 3,5 statt 16 s CPU-Zeit für 20 s Video
         cmd = [self.ffmpeg, "-hide_banner", "-loglevel", "error", "-y",
+               *([] if mode == "fast" else ["-hwaccel", "auto"]),
                "-ss", f"{start:.3f}", "-i", src, "-t", f"{length:.3f}"]
         if mode == "fast":
             # verlustfrei: beginnt am Schlüsselbild vor dem Anfang (alle 2 s eins)
@@ -383,7 +448,8 @@ class Editor:
             fmt = src_fmt
         else:
             backend, fmt = self.encoder(src_fmt)
-            vf, venc = self._video_args(backend, fmt, max(14, self.rr.QUALITY_CQ - 2))
+            vf, venc = self._video_args(backend, fmt, max(14, self.rr.QUALITY_CQ - 2),
+                                        info.get("fps") or 60)
             cmd += ["-map", "0:v:0", "-map", "0:a:0?", "-vf", vf, *venc,
                     "-c:a", "aac", "-b:a", "192k"]
         if fmt == "hevc":
@@ -408,12 +474,15 @@ class Editor:
         out = self.proxy_path(src)
         if os.path.exists(out):
             return {"ready": True}
+        running = self._proxy_jobs.get(out)
+        if running and self.jobs[running]["status"] == "running":
+            return {"job": running}  # Clip verlassen und wieder geöffnet: gleicher Auftrag
         info = self.probe(src) or {"duration": 60}
         backend, fmt = self.encoder("h264")
-        vf, venc = self._video_args(backend, fmt, 28)
+        vf, venc = self._video_args(backend, fmt, 28, info.get("fps") or 60)
         tmp = out[:-4] + ".tmp.mp4"
-        cmd = [self.ffmpeg, "-hide_banner", "-loglevel", "error", "-y", "-i", src,
-               "-map", "0:v:0", "-map", "0:a:0?", "-vf", "scale=-2:720," + vf, *venc,
+        cmd = [self.ffmpeg, "-hide_banner", "-loglevel", "error", "-y", "-hwaccel", "auto",
+               "-i", src, "-map", "0:v:0", "-map", "0:a:0?", "-vf", "scale=-2:720," + vf, *venc,
                "-c:a", "aac", "-b:a", "128k", "-movflags", "+faststart",
                "-progress", "pipe:1", "-nostats", tmp]
 
@@ -421,7 +490,8 @@ class Editor:
             os.replace(tmp, out)
             return os.path.basename(out)
 
-        return {"job": self.start_job(cmd, info["duration"], tmp, finish)}
+        self._proxy_jobs[out] = self.start_job(cmd, info["duration"], tmp, finish)
+        return {"job": self._proxy_jobs[out]}
 
     def start_job(self, cmd, length, tmp, finish):
         job_id = uuid.uuid4().hex[:12]
@@ -431,9 +501,11 @@ class Editor:
         def run():
             errors = []
             try:
-                proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                                        creationflags=NO_WINDOW | BELOW_NORMAL)
+                proc = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                                        stderr=subprocess.PIPE, creationflags=NO_WINDOW | BELOW_NORMAL)
                 job["_proc"] = proc
+                if job.get("cancelled"):  # Abbruch kam, bevor ffmpeg lief
+                    proc.kill()
                 reader = threading.Thread(target=lambda: errors.extend(proc.stderr), daemon=True)
                 reader.start()
                 for raw in proc.stdout:
@@ -525,14 +597,21 @@ class Editor:
 
     def trash(self, clip):
         path = self.clip_path(clip)
+        links = [f for f in glob.glob(os.path.join(self.rr.OUTPUT_DIR, UPLOAD_FOLDER, "*.mp4"))
+                 if os.path.samefile(f, path)]
         send_to_recycle_bin(path)
+        for link in links:  # sonst belegt die Upload-Datei den Platz des Clips weiter
+            try:
+                os.remove(link)
+            except OSError:
+                pass
         print(f"Editor: in den Papierkorb verschoben: {clip}")
         return {"ok": True}
 
     def take_pending(self):
         self.last_ping = time.time()
         pending, self.pending = self.pending, None
-        return pending or {}
+        return {"stamp": self.folder_stamp(), **(pending or {})}
 
 
 # ---------------------------------------------------------------- HTTP-Server
@@ -558,14 +637,12 @@ def make_handler(ed: Editor):
             pass
 
         # ---- Antworten
-        def _send(self, code, body, ctype, extra=None):
+        def _send(self, code, body, ctype):
             self.send_response(code)
             self.send_header("Content-Type", ctype)
             self.send_header("Content-Length", str(len(body)))
             self.send_header("Cache-Control", "no-store")
             self.send_header("X-Content-Type-Options", "nosniff")
-            for k, v in (extra or {}).items():
-                self.send_header(k, v)
             self.end_headers()
             self.wfile.write(body)
 
@@ -576,7 +653,7 @@ def make_handler(ed: Editor):
         def _error(self, code, message):
             self._json({"error": message}, code)
 
-        def _file(self, path, ctype):
+        def _file(self, path, ctype, cache="no-store"):
             """Datei senden, mit Range-Unterstützung (zum Spulen im Video)."""
             size = os.path.getsize(path)
             start, end, code = 0, size - 1, 200
@@ -598,7 +675,7 @@ def make_handler(ed: Editor):
             self.send_header("Content-Type", ctype)
             self.send_header("Accept-Ranges", "bytes")
             self.send_header("Content-Length", str(end - start + 1))
-            self.send_header("Cache-Control", "no-store")
+            self.send_header("Cache-Control", cache)
             if code == 206:
                 self.send_header("Content-Range", f"bytes {start}-{end}/{size}")
             self.end_headers()
@@ -638,7 +715,8 @@ def make_handler(ed: Editor):
             arg = lambda key: (query.get(key) or [""])[0]
             try:
                 if path == "/api/clips":
-                    return self._json({"clips": ed.list_clips(), "dir": ed.rr.OUTPUT_DIR})
+                    stamp = ed.folder_stamp()  # vor dem Lesen, damit nichts durchrutscht
+                    return self._json({"clips": ed.list_clips(), "stamp": stamp})
                 if path == "/api/info":
                     info = ed.describe(ed.clip_path(arg("clip")))
                     if not info:
@@ -648,10 +726,11 @@ def make_handler(ed: Editor):
                     return self._json(ed.job_state(arg("id")))
                 if path == "/api/pending":
                     return self._json(ed.take_pending())
-                if path.startswith("/thumb/"):
-                    return self._file(ed.thumb(path[7:]), "image/jpeg")
-                if path.startswith("/strip/"):
-                    return self._file(ed.strip(path[7:]), "image/jpeg")
+                if path.startswith(("/thumb/", "/strip/")):
+                    make = ed.thumb if path.startswith("/thumb/") else ed.strip
+                    # mit Versions-Angabe (v=...) darf das Fenster das Bild behalten
+                    return self._file(make(path[7:]), "image/jpeg",
+                                      "private, max-age=31536000" if arg("v") else "no-store")
                 if path.startswith("/media/"):
                     return self._file(ed.media(path[7:], arg("proxy") == "1"), "video/mp4")
                 return self._error(404, "Nicht gefunden")
@@ -665,8 +744,11 @@ def make_handler(ed: Editor):
             if not self._host_ok() or not secrets.compare_digest(
                     self.headers.get("X-Token", "").encode(), ed.token.encode()):
                 return self._error(403, "Verboten")
-            length = int(self.headers.get("Content-Length") or 0)
-            if length > 100_000:
+            try:
+                length = int(self.headers.get("Content-Length") or 0)
+            except ValueError:
+                return self._error(400, "Ungültige Anfrage")
+            if not 0 <= length <= 100_000:
                 return self._error(413, "Anfrage zu groß")
             try:
                 data = json.loads(self.rfile.read(length) or b"{}")
@@ -707,6 +789,20 @@ def open_request(ed, clip):
 
 
 # ---------------------------------------------------------------- Start
+
+def clean_browser_profile(profile):
+    """Überflüssige Edge-Komponenten aus dem eigenen Browser-Profil des Editors löschen
+    (nur bevor sein Edge startet). Einstellungen des Fensters bleiben erhalten."""
+    for name in BROWSER_JUNK:
+        shutil.rmtree(os.path.join(profile, name), ignore_errors=True)
+
+
+def edge_command(edge, url, profile):
+    return [edge, f"--app={url}", f"--user-data-dir={profile}", "--no-first-run",
+            "--no-default-browser-check", "--disable-sync", "--disable-extensions",
+            "--disable-component-update", "--disable-background-networking",
+            "--disable-features=Translate", "--window-size=1320,920"]
+
 
 def _state_file(rr):
     return os.path.join(rr.DATA_DIR, "editor.json")
@@ -763,6 +859,7 @@ def run(rr, clip=None):
     except rr.RecorderError as e:
         rr.message_box(e)
         return
+    ed.clean_cache()
     server = Server(("127.0.0.1", 0), make_handler(ed))
     ed.port = server.server_address[1]
     state_file = _state_file(rr)
@@ -777,11 +874,9 @@ def run(rr, clip=None):
     proc = None
     try:
         if edge:
-            proc = subprocess.Popen([
-                edge, f"--app={url}",
-                f"--user-data-dir={os.path.join(rr.DATA_DIR, 'editor_browser')}",
-                "--no-first-run", "--no-default-browser-check", "--disable-sync",
-                "--disable-features=Translate", "--window-size=1320,920"])
+            profile = os.path.join(rr.DATA_DIR, "editor_browser")
+            clean_browser_profile(profile)
+            proc = subprocess.Popen(edge_command(edge, url, profile))
         else:
             os.startfile(url)  # ohne Edge: im Standardbrowser
         started = time.time()

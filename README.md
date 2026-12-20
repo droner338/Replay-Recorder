@@ -10,6 +10,7 @@ Nimmt im Hintergrund ständig Bildschirm, Systemsound und Mikrofon auf und speic
 - **Systemsound + Mikrofon** in einer Tonspur, Lautstärke getrennt einstellbar
 - **Noise Gate** fürs Mikro, damit Atmen und Hintergrundgeräusche nicht dauerhaft zu hören sind, mit Einmess-Assistent
 - **Videoqualität** (CQ 18–27) und **Format** (H.264 oder HEVC) im Tray-Menü
+- **Pause:** Die Aufnahme lässt sich im Tray-Menü anhalten und fortsetzen. Der Encoder der Grafikkarte ist dann frei, und was schon im Puffer ist, lässt sich weiterhin speichern
 - **Autostart** mit Windows, an- und abschaltbar
 - Ton und Benachrichtigung nach jedem gespeicherten Clip (über Spielen im Vollbild nur der Ton, damit das Spiel nicht ausgebremst wird)
 - **Nur in der Plus-Variante:** Clip-Editor zum Zuschneiden und Hochladen auf YouTube (siehe unten)
@@ -45,21 +46,24 @@ Deinstallieren geht über *Einstellungen → Apps → Installierte Apps → Repl
 
 | Aktion | So geht's |
 |---|---|
-| Letzte 3 Minuten speichern | **Druck**-Taste (oder Doppelklick aufs Tray-Symbol) |
+| Letzte 3 Minuten speichern | **Druck**-Taste (oder Linksklick aufs Tray-Symbol) |
 | Andere Speichern-Taste | Tray-Menü → *Speichern-Taste ändern ...*, dann die gewünschte Taste oder Kombination drücken (z. B. **F9** oder **Alt+F10**). Gilt sofort, ohne Neustart. Esc bricht ab. |
 | Clips ansehen | Tray-Menü → *Replays-Ordner öffnen* (Standard: `Videos\Replays`) |
+| Aufnahme anhalten | Tray-Menü → *Aufnahme pausieren*, später *Aufnahme fortsetzen* |
 | Beenden | Tray-Menü → *Beenden* oder **Strg+Alt+F10** |
 | Clip zuschneiden (Plus) | Tray-Menü → *Letzten Clip bearbeiten ...* |
 | Alle Clips ansehen (Plus) | Tray-Menü → *Clips ansehen und hochladen ...* |
 
-Das Tray-Symbol ist **rot**, während aufgenommen wird, und **orange**, während ein Clip gespeichert wird. Beim Speichern wartet das Programm bis zu 10 Sekunden, bis die letzten Sekunden fertig geschrieben sind. Dafür endet der Clip genau beim Tastendruck.
+Das Tray-Symbol ist **rot**, während aufgenommen wird, **orange**, während ein Clip gespeichert wird, und **grau**, wenn gerade nicht aufgenommen wird (pausiert oder z. B. bei gesperrtem Bildschirm). Beim Speichern wartet das Programm bis zu 10 Sekunden, bis die letzten Sekunden fertig geschrieben sind. Dafür endet der Clip genau beim Tastendruck.
+
+Wird ein Mikrofon oder Kopfhörer abgezogen oder das Standardgerät in Windows gewechselt, verbindet sich der Ton von selbst neu. Ein Neustart ist dafür nicht nötig.
 
 ## Clip-Editor (Plus)
 
 Der Editor öffnet sich in einem eigenen Fenster und läuft als eigener Prozess, damit die Aufnahme nie gestört wird.
 
-- **Übersicht:** alle Clips mit Vorschaubild, Spielname, Datum, Länge und Größe; *Ordner* zeigt die Datei im Explorer, *Löschen* verschiebt sie in den Papierkorb.
-- **Zuschneiden:** Die gelben Griffe in der Zeitleiste ziehen oder mit **I** und **O** Anfang und Ende an der aktuellen Stelle setzen. Leertaste = Start/Pause, ← → = 1 Sekunde, Umschalt + ← → = 1 Bild.
+- **Übersicht:** alle Clips mit Vorschaubild, Spielname, Datum, Länge und Größe; *Ordner* zeigt die Datei im Explorer, *Löschen* verschiebt sie in den Papierkorb. Die Liste lässt sich nach Spiel filtern und sortieren und aktualisiert sich von selbst, wenn ein neuer Clip gespeichert wurde.
+- **Zuschneiden:** Die gelben Griffe in der Zeitleiste ziehen oder mit **I** und **O** Anfang und Ende an der aktuellen Stelle setzen. Leertaste = Start/Pause, ← → = 1 Sekunde, Umschalt + ← → = 1 Bild, Pos1 / Ende = Anfang / Ende der Auswahl, Esc = zurück zur Übersicht.
   - *Genau* kodiert die Auswahl mit der Grafikkarte neu und schneidet bildgenau (ein paar Sekunden Wartezeit).
   - *Schnell* schneidet ohne Neukodieren in unter einer Sekunde, beginnt aber am vorherigen Schlüsselbild (bis zu 2 s früher).
   - Das Ergebnis wird als `..._geschnitten.mp4` neben dem Original gespeichert. Das Original bleibt unverändert.
@@ -96,6 +100,26 @@ winget install JRSoftware.InnoSetup
 Ergebnis: `dist\installer\Replay-Recorder-Setup-<Version>.exe` und `Replay-Recorder-Plus-Setup-<Version>.exe` (nur eine Variante: `build.py standard` bzw. `build.py plus`). Die Versionsnummer steht in `replay_recorder.py` (`APP_VERSION`).
 
 Zum Entwickeln lässt sich das Skript auch direkt starten: `Replay-Recorder (Fehlersuche mit Konsole).bat` zeigt alle Ausgaben in einer Konsole. `make_exe.py` erzeugt `.venv\Scripts\Replay-Recorder.exe`, damit Windows auch beim Starten als Skript „Replay-Recorder“ statt „Python“ anzeigt.
+
+### Aufbau des Codes
+
+| Datei | Inhalt |
+|---|---|
+| `replay_recorder.py` | Einstellungen, Aufnahme mit Ringpuffer, Speichern, Tray-Menü, Programmstart |
+| `audio.py` | Systemsound und Mikrofon lesen, mischen, Noise Gate |
+| `hotkeys.py` | Tasten anmelden und im Einstell-Fenster erkennen |
+| `indicator.py` | Aufnahme-Symbol am Bildschirmrand |
+| `winapi.py` | Alle direkten Windows-Aufrufe |
+| `clip_editor.py`, `editor_ui/` | Clip-Editor (nur Plus) |
+| `tests/` | Automatische Tests |
+
+### Tests
+
+```powershell
+.venv\Scripts\python.exe -m unittest discover -s tests
+```
+
+Die Tests laufen in einem Wegwerf-Ordner mit Testbild und künstlichem Ton. Sie nehmen weder Bildschirm noch Mikrofon auf und ändern keine Einstellungen. Nötig ist nur ffmpeg.
 
 ## Technik
 
