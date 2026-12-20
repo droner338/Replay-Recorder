@@ -99,7 +99,7 @@ Zum Entwickeln lässt sich das Skript auch direkt starten: `Replay-Recorder (Feh
 
 ## Technik
 
-- Video: `ffmpeg` mit `ddagrab` (Desktop Duplication) → `*_nvenc` / `*_amf` / `*_qsv` / `libx264`, 10-Sekunden-Segmente im Temp-Ordner als Ringpuffer. Beim Start wird mit einem kurzen Test-Encode ermittelt, welcher Encoder funktioniert. Welcher es geworden ist, steht im Tray-Menü unter „Encoder“.
+- Video: `ffmpeg` mit `ddagrab` (Desktop Duplication) → `*_nvenc` / `*_amf` / `*_qsv` / `libx264`, 10-Sekunden-Segmente im Temp-Ordner als Ringpuffer. Beim Start wird mit einem kurzen Test-Encode ermittelt, welcher Encoder funktioniert. Welcher es geworden ist, steht im Tray-Menü unter „Encoder“. Warum der Task-Manager dabei viel GPU-Last anzeigt, steht in [docs/Encoder-Last.md](docs/Encoder-Last.md).
 - Wechselt ein Spiel in den Vollbildmodus oder ändert die Auflösung, bricht Windows die Bildschirmaufnahme kurz ab. Der Replay-Recorder erkennt das, startet die Aufnahme in etwa 1 s neu und behält dabei den bisherigen Puffer. Gespeicherte Clips werden aus den Abschnitten nahtlos zusammengesetzt.
 - Audio: WASAPI-Loopback des Standard-Ausgabegeräts + Mikrofon über [SoundCard](https://github.com/bastibe/SoundCard), in Python gemischt und an ffmpeg übergeben
 - Clip-Editor (Plus): `clip_editor.py` startet einen lokalen Server (nur `127.0.0.1`, mit zufälligem Token) und zeigt die Oberfläche aus `editor_ui/` in einem Microsoft-Edge-App-Fenster. Die Standard-Variante enthält beides nicht.
